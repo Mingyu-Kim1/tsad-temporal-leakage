@@ -2,7 +2,7 @@
 
 Code and stored results for
 
-> M. Kim, S. Song. *Adaptation–evaluation temporal leakage in cross-domain time-series anomaly detection: Reassessing contamination robustness and adaptation strategies for fleet condition monitoring.* Submitted to *Reliability Engineering & System Safety*.
+> M. Kim, S. Song. *Adaptation–evaluation temporal leakage in cross-domain time-series anomaly detection: Reassessing contamination robustness and adaptation strategies for fleet condition monitoring.* Manuscript prepared for submission to *Reliability Engineering & System Safety*.
 
 When a sliding-window anomaly detector is adapted to a target unit with a small reference pool, the pool and the evaluation windows can share time spans even though they differ as arrays (e.g. adaptation stride 5, evaluation stride 1). This repository provides
 
@@ -10,7 +10,7 @@ When a sliding-window anomaly detector is adapted to a target unit with a small 
 2. **`code/`** — the full experiment and analysis pipeline.
 3. **`work/`** — the stored result tables from which every number in the paper is computed, and **`tools/verify_paper_numbers.py`**, which recomputes them (367 checks).
 
-**Release `v1.0` (tag `v1.0-ress`) corresponds to the manuscript submitted to *Reliability Engineering & System Safety* (December 2026).** Files with the suffix `_v16` are the results used for that manuscript. Earlier commits on `main` give different values for some pairs (see *Changes from earlier versions* below).
+**Release `v1.0` (tag `v1.0-ress`) corresponds to the manuscript prepared for submission to *Reliability Engineering & System Safety* (December 2026).** Files with the suffix `_v16` are the results used for that manuscript. Earlier commits on `main` give different values for some pairs (see *Changes from earlier versions* below).
 
 ## Main results
 
@@ -129,7 +129,7 @@ Model checkpoints are not included because of their size. All stored results in 
   title   = {Adaptation--evaluation temporal leakage in cross-domain time-series anomaly detection: Reassessing contamination robustness and adaptation strategies for fleet condition monitoring},
   author  = {Kim, Mingyu and Song, Seunghwan},
   journal = {Reliability Engineering \& System Safety},
-  note    = {Submitted},
+  note    = {Manuscript prepared for submission},
   year    = {2026}
 }
 ```
