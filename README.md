@@ -10,7 +10,7 @@ When a sliding-window anomaly detector is adapted to a target unit with a small 
 2. **`code/`** — the full experiment and analysis pipeline.
 3. **`work/`** — the stored result tables from which every number in the paper is computed, and **`tools/verify_paper_numbers.py`**, which recomputes them (367 checks).
 
-**Release `v1.0` (tag `v1.0-ress`) corresponds to manuscript version v16 (December 2026).** Earlier commits on `main` correspond to earlier drafts and give different values for some pairs (see *Changes from earlier drafts* below).
+**Release `v1.0` (tag `v1.0-ress`) corresponds to the manuscript submitted to *Reliability Engineering & System Safety* (December 2026).** Files with the suffix `_v16` are the results used for that manuscript. Earlier commits on `main` give different values for some pairs (see *Changes from earlier versions* below).
 
 ## Main results
 
@@ -76,7 +76,7 @@ python run.py make_paper_figures.py             # data of Fig. 3-7 from the stor
 
 `tools/run_v16.sh` needs the score dumps written by the runs (`jobs_out/final/*/scores_dump`), which are not in the repository because of their size; its outputs are stored in `work/` and checked by `tools/verify_paper_numbers.py`.
 
-| Paper (v16) | Script (`code/`) | Stored result (`work/`) |
+| Paper | Script (`code/`) | Stored result (`work/`) |
 |---|---|---|
 | Table 3 (leakage audit) | `make_time_masks.py`, `final_36_rescore_timeidx.py`, `leakage_audit/` | `rescore_summary_v16.csv`, `time_mask_check.csv`, `tables_final/A1_leakage_audit.csv` |
 | Table 4, Fig. 3 (IN / OUT of the pool span) | `final_45_leakage_mechanism.py` | `mechanism_merged.csv` |
@@ -88,7 +88,7 @@ python run.py make_paper_figures.py             # data of Fig. 3-7 from the stor
 | Table 11 (ranking region) | `a4_rank_v16.py` | `results_a4_v16/` |
 | Table 12, Fig. 7 (capacity) | `final_70_sweep.py` | `results_rescored_v16.csv` (`SWEEP_REPORT`), tuning: `SWEEP_TUNE` |
 | Table 13 (TranAD, USAD) | `run_all_xjtu_fixed.py` (stage S5), `tranad_model.py`, `usad_model.py`, `s5_rescore_v16.py` | `results_rescored_v16.csv` (`S5_baseline`), `s5_rescored_v16.csv` |
-| Section 5.4 (matched subsample) | `s2_matched.py` (`--time-masks time_masks.npz` for v16) | Boiler: `results_s2/`; SMAP_G-6toE-1: `results_s2_v16/` |
+| Section 5.4 (matched subsample) | `s2_matched.py` (`--time-masks time_masks.npz`) | Boiler: `results_s2/`; SMAP_G-6toE-1: `results_s2_v16/` |
 | Table 14, Section 5.7 (scaler 2 × 2: AV / A / V / N0) | `paper_suite/norm_worker.py`, `paper_suite/norm_analyze.py` | `paper_suite/norm_tables/`, `cliptest_out/` |
 | Section 4.4 (rerun with the public code) | `paper_suite/repro.py` | `paper_suite/repro/repro_summary.csv` |
 | Fig. 5 (deciles) | `final_65_diagnose.py` | `diagnose_out/` |
@@ -106,9 +106,9 @@ Not included: Section 5.8 / Table 15 (robot fleet, data under NDA). The scripts 
 - Pair names keep the original code prefix: `MSL_G-6toE-1` and `MSL_G-6toE-13` are the SMAP pairs of the paper.
 - `adapter_latent` is the proposed configuration; `adapter_isca` is "Adapter + self-refine" in the paper.
 
-### Changes from earlier drafts
+### Changes from earlier versions
 
-E1 and E2(g) are now computed by `final_36_rescore_timeidx.py` from masks built on raw time indices (`make_time_masks.py`). Earlier drafts used `final_35_rescore.py`, which dilated window-hash matches; that gives the same masks for Boiler but treated the 122 repeated windows of SMAP_G-6toE-1 as a shared time span (797 windows). The files `results_rescored.csv`, `core_results_seed15/` and `tables_final/` are kept for traceability but are not the source of the v16 numbers; `code/check_v16_rescore.py` shows that the two rescorings agree in every S1 cell outside SMAP_G-6toE-1.
+E1 and E2(g) are now computed by `final_36_rescore_timeidx.py` from masks built on raw time indices (`make_time_masks.py`). Earlier versions of this repository used `final_35_rescore.py`, which dilated window-hash matches; that gives the same masks for Boiler but treated the 122 repeated windows of SMAP_G-6toE-1 as a shared time span (797 windows). The files `results_rescored.csv`, `core_results_seed15/` and `tables_final/` are kept for traceability but are not the source of the reported numbers; `code/check_v16_rescore.py` shows that the two rescorings agree in every S1 cell outside SMAP_G-6toE-1.
 
 ## Data availability
 
