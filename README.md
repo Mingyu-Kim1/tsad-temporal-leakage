@@ -8,7 +8,7 @@ When a sliding-window anomaly detector is adapted to a target unit with a small 
 
 1. **`leakage_audit/`** — a standalone, NumPy-only implementation of the audit and control used in the paper (exact-match control E1, time-span control E2(g), evaluability check). It does not depend on the experiment code and can be applied to any windowed experiment.
 2. **`code/`** — the full experiment and analysis pipeline.
-3. **`work/`** — the stored result tables from which every number in the paper is computed, and **`tools/verify_paper_numbers.py`**, which recomputes them (367 checks).
+3. **`work/`** — the stored results from which the tables and figures of the paper are computed, and **`tools/verify_paper_numbers.py`**, which recomputes Tables 3–14 and selected values reported in the text (367 checks).
 
 **Release `v1.0` (tag `v1.0-ress`) corresponds to the manuscript prepared for submission to *Reliability Engineering & System Safety* (December 2026).** Files with the suffix `_v16` are the results used for that manuscript. Earlier commits on `main` give different values for some pairs (see *Changes from earlier versions* below).
 
@@ -18,11 +18,11 @@ Leakage-controlled adaptation gain, E2(0), 14 scorable pairs x 15 seeds (Table 8
 
 | Method | Trainable params | Mean ΔAUROC [95% CI] | Median | Win / tie / loss | Worst observed loss | Wilcoxon p |
 |---|---|---|---|---|---|---|
-| Adapter (input) | 357–3,607 | +0.008 [0.004, 0.013] | +0.006 | 11 / 2 / 1 | −0.0003 | 0.002 |
+| Adapter (input) | 1,332–3,607 | +0.008 [0.004, 0.013] | +0.006 | 11 / 2 / 1 | −0.0003 | 0.002 |
 | **Adapter (latent, 1%)** | 8,352 | **+0.036** [0.012, 0.066] | +0.009 | 11 / 2 / 1 | **−0.022** | 0.007 |
 | Adapter + self-refine | 8,352 | +0.031 [0.012, 0.052] | +0.007 | 10 / 2 / 2 | −0.008 | 0.013 |
-| Adapter (output) | 357–3,607 | +0.032 [−0.053, 0.112] | +0.042 | 10 / 0 / 4 | −0.352 | 0.153 |
-| Full fine-tuning | 813,593–852,243 | +0.090 [0.022, 0.162] | +0.062 | 10 / 1 / 3 | −0.102 | 0.035 |
+| Adapter (output) | 1,332–3,607 | +0.032 [−0.053, 0.112] | +0.042 | 10 / 0 / 4 | −0.352 | 0.153 |
+| Full fine-tuning | 825,188–852,243 | +0.090 [0.022, 0.162] | +0.062 | 10 / 1 / 3 | −0.102 | 0.035 |
 
 Leakage audit (Table 3): adaptation and evaluation windows share time spans in 15 of 23 pairs, and 9 of these have no scorable windows left after control. Without control, the contamination slope of full fine-tuning on Boiler (ρ 0 → 20%) is −0.312; under time-span control it is −0.002 (Table 7).
 
@@ -78,7 +78,7 @@ python run.py make_paper_figures.py             # data of Fig. 3-7 from the stor
 
 | Paper | Script (`code/`) | Stored result (`work/`) |
 |---|---|---|
-| Table 3 (leakage audit) | `make_time_masks.py`, `final_36_rescore_timeidx.py`, `leakage_audit/` | `rescore_summary_v16.csv`, `time_mask_check.csv`, `tables_final/A1_leakage_audit.csv` |
+| Table 3 (leakage audit) | `make_time_masks.py`, `final_36_rescore_timeidx.py`, `leakage_audit/` | `rescore_summary_v16.csv`, `time_mask_check.csv`, `tables_final/A1_leakage_audit.csv` (Boiler; the SMAP_G-6toE-1 row of A1 predates the raw-time masks, its leaked-anomaly share comes from `time_mask_check.csv`) |
 | Table 4, Fig. 3 (IN / OUT of the pool span) | `final_45_leakage_mechanism.py` | `mechanism_merged.csv` |
 | Tables 5–7 (slopes, gains by definition) | `final_36_rescore_timeidx.py` | `results_rescored_v16.csv` (S2 and S1 run folders) |
 | Table 8, Fig. 6 (gain at ρ = 0) | `final_36_rescore_timeidx.py`, `a1_target_sensitivity.py` (CI) | `results_rescored_v16.csv` (S1) |
