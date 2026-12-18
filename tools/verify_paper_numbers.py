@@ -398,9 +398,61 @@ def main():
     check("full FT best setting under E2", e2.idxmax(), "fullft_lr0.0001_e40")
     check("full FT E2 advantage of the E2-best setting", e2.max() - e2["fullft_lr0.0003_e40"], 0.003)
 
+    print("== Section 5.4  SMAP_G-6toE-1 slopes incl. matched subsample, raw-time masks (results_s2_v16/)")
+    sv = rd("results_s2_v16/s2_slopes.csv")
+    sv = sv[sv.pair == "MSL_G-6toE-1"]
+    vals = sv[["slope_E0", "slope_E2", "slope_E0_matched"]].to_numpy().ravel()
+    check("E0 / E2 / matched slopes, both methods, lowest", vals.min(), -0.009)
+    check("E0 / E2 / matched slopes, both methods, highest", vals.max(), -0.003)
+
+    print("== Table 14  pair-level gain under four scaler settings (paper_suite/norm_tables/pair_level.csv, E2, seeds 0-2)")
+    pl = rd("paper_suite/norm_tables/pair_level.csv")
+    pl = pl[pl.metric == "auroc_E2f"].groupby(["pair", "method", "cond"]).gain_rho0.mean().unstack()
+    T14 = {"Boiler_1to2": ((0.043, 0.043, 0.050), (0.058, 0.058, 0.081)),
+           "Boiler_1to3": ((0.073, 0.072, 0.087), (0.143, 0.145, 0.163)),
+           "Boiler_2to1": ((0.090, 0.080, 0.106), (0.160, 0.154, 0.167)),
+           "Boiler_2to3": ((0.017, 0.013, 0.022), (0.013, -0.011, -0.002)),
+           "Boiler_3to1": ((0.012, -0.019, 0.026), (0.123, 0.102, 0.117)),
+           "Boiler_3to2": ((0.007, 0.000, 0.006), (0.012, 0.009, 0.017)),
+           "SMD_1-1to1-2": ((0.011, 0.011, 0.011), (0.243, 0.245, 0.245)),
+           "MSL_P-10toP-11": ((0.000, 0.000, 0.000), (0.081, 0.081, 0.081))}
+    for p, ws in T14.items():
+        for m, w in zip(("adapter_latent", "full_ft"), ws):
+            r = pl.loc[(p, m)]
+            check(f"{p} {m} AV", r["AV"], w[0])
+            check(f"{p} {m} A/V/N0 low", r[["A", "V", "N0"]].min(), w[1])
+            check(f"{p} {m} A/V/N0 high", r[["A", "V", "N0"]].max(), w[2])
+
+    print("== Section 5.7  scaler text values")
+    c1 = rd("cliptest_out/C1_normalization_variants.csv").pivot(index="pair", columns="variant", values="auroc_tail")
+    dc = c1["clip"] - c1["raw"]
+    check("clipping: mean change of controlled AUROC (6 Boiler pairs)", dc.mean(), 0.0011, 4)
+    check("clipping: largest change", dc.max(), 0.0031, 4)
+    pv = rd("paper_suite/norm_tables/paired_vs_AV.csv")
+    pv = pv[(pv.metric == "auroc_E2f") & pv.method.isin(["adapter_latent", "full_ft"])]
+    check("pre-specified rule: comparisons", float(len(pv)), 36, 0)
+    check("pre-specified rule: comparisons above 0.02", float((pv.max_abs_diff > 0.02).sum()), 24, 0)
+    pl2 = rd("paper_suite/norm_tables/pair_level.csv")
+    pl2 = pl2[(pl2.metric == "auroc_E2f") & pl2.method.isin(["adapter_latent", "full_ft"])]
+    ps = pl2.pivot_table(index=["pair", "method", "seed"], columns="cond", values=["gain_rho0", "slope_0_20"])
+    big = max((ps[q][["A", "V", "N0"]].sub(ps[q]["AV"], axis=0)).abs().max().max() for q in ("gain_rho0", "slope_0_20"))
+    check("largest change of a gain or slope in one seed", big, 0.097)
+
+    print("== Section 4.4  rerun with the public code (paper_suite/repro/repro_summary.csv)")
+    rp = rd("paper_suite/repro/repro_summary.csv").set_index(["mode", "metric"])
+    check("stored backbones: AUROC values compared", float(rp.loc[("ckpt", "auroc"), "n_cells"]), 72, 0)
+    check("stored backbones: bit-identical", float(rp.loc[("ckpt", "auroc"), "n_identical"]), 69, 0)
+    check("stored backbones: max difference", rp.loc[("ckpt", "auroc"), "max_abs_diff"], 0.002)
+    check("repeated pre-training: AUROC values compared", float(rp.loc[("fresh", "auroc"), "n_cells"]), 24, 0)
+    check("repeated pre-training: bit-identical", float(rp.loc[("fresh", "auroc"), "n_identical"]), 17, 0)
+    check("repeated pre-training: max difference", rp.loc[("fresh", "auroc"), "max_abs_diff"], 0.013)
+    for mode in ("ckpt", "fresh"):
+        r = rp.loc[(mode, "gain_sign_agreement")]
+        check(f"{mode}: adaptation gains keeping their sign", float(r.n_identical), 20, 0)
+
     n, ok = len(RESULTS), sum(RESULTS)
     print(f"\n{ok}/{n} checks passed")
-    print("Not covered here: Table 14 (scaler settings) and Section 5.8 / Table 15 (robot fleet, data under NDA).")
+    print("Not covered here: Section 5.8 / Table 15 (robot fleet, data under NDA).")
     return 0 if ok == n else 1
 
 

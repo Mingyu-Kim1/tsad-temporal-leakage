@@ -21,6 +21,8 @@ S2(오염 주입) 실행의 window 점수로 E0 부분표본 기울기 비교를
     매칭 표본의 중복 비율(leak_share)이 거의 0 이면 그 pair 는 분리 불가
 
 마스크와 조건 매칭은 final_35_rescore.py 와 같은 방식을 쓴다.
+    (원고 v16: --time-masks time_masks.npz 를 주면 시간 인덱스 기반 마스크를 쓴다.
+     Boiler 는 두 방식의 마스크가 같고, SMAP_G-6toE-1 만 다르다.)
     exact mask   : leakfix_masks.npz 에서 labels_hash(y) 로 조회
     temporal mask: exact mask 를 W-1 만큼 dilate (gap_mult 1.0)
     조건 매칭    : 같은 실행 폴더 results.csv 의 (n_eval_windows, auroc) 키
@@ -254,7 +256,11 @@ def slope(x, v):
 
 
 def cmd_analyze(a):
-    masks = load_masks(a.masks)
+    masks = load_masks(a.masks) if not a.time_masks else {}
+    tmasks = None
+    if a.time_masks:
+        z = np.load(a.time_masks, allow_pickle=True)
+        tmasks = {k: np.asarray(z[k]).astype(bool) for k in z.files if k != "__meta__"}
     r, lut = load_lut(a.runs, a.stage, a.methods, a.seeds)
     print(f"[결과표] {len(r)}행 | contam {sorted(r.contam.unique())}")
     rng = np.random.default_rng(a.seed)
@@ -274,13 +280,21 @@ def cmd_analyze(a):
         if cond is None:
             stat[st] += 1
             continue
-        ke = masks.get(lhash(y))
-        if ke is None or ke.size != y.size:
-            stat["no_mask"] += 1
-            continue
         pair, method, seed, contam = cond
         W = a.w_bench if pair.startswith(BENCH) else a.w_field
-        keep = ~dilate(~ke, max(int(round(a.gap_mult * W)) - 1, 0))
+        if tmasks is not None:                  # raw-time masks (make_time_masks.py), True = removed
+            g = {1.0: "g=0", 2.0: "g=100", 5.0: "g=400"}[a.gap_mult]
+            rm = tmasks.get(f"{lhash(y)}|{g}")
+            if rm is None or rm.size != y.size:
+                stat["no_mask"] += 1
+                continue
+            keep = ~rm
+        else:
+            ke = masks.get(lhash(y))
+            if ke is None or ke.size != y.size:
+                stat["no_mask"] += 1
+                continue
+            keep = ~dilate(~ke, max(int(round(a.gap_mult * W)) - 1, 0))
         if len(np.unique(y[keep])) < 2:
             stat["not_evaluable"] += 1
             continue
@@ -383,6 +397,8 @@ if __name__ == "__main__":
             q.add_argument("--min-leak", type=float, default=0.02)
             q.add_argument("--min-mix", type=float, default=0.5)
             q.add_argument("--seed", type=int, default=0)
+            q.add_argument("--time-masks", default=None,
+                           help="time_masks.npz (manuscript v16): use raw-time masks instead of dilated hash masks")
     q = sp.add_parser("plan")
     q.add_argument("--seeds", nargs="*", type=int, default=[0, 1, 2])
     q.add_argument("--prefix", default=r"jobs_out\final\S2_dump")

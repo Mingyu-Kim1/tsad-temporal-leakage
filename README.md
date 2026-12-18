@@ -8,7 +8,7 @@ When a sliding-window anomaly detector is adapted to a target unit with a small 
 
 1. **`leakage_audit/`** — a standalone, NumPy-only implementation of the audit and control used in the paper (exact-match control E1, time-span control E2(g), evaluability check). It does not depend on the experiment code and can be applied to any windowed experiment.
 2. **`code/`** — the full experiment and analysis pipeline.
-3. **`work/`** — the stored result tables from which every number in the paper is computed, and **`tools/verify_paper_numbers.py`**, which recomputes them (304 checks).
+3. **`work/`** — the stored result tables from which every number in the paper is computed, and **`tools/verify_paper_numbers.py`**, which recomputes them (367 checks).
 
 **Release `v1.0` (tag `v1.0-ress`) corresponds to manuscript version v16 (December 2026).** Earlier commits on `main` correspond to earlier drafts and give different values for some pairs (see *Changes from earlier drafts* below).
 
@@ -88,11 +88,13 @@ python run.py make_paper_figures.py             # data of Fig. 3-7 from the stor
 | Table 11 (ranking region) | `a4_rank_v16.py` | `results_a4_v16/` |
 | Table 12, Fig. 7 (capacity) | `final_70_sweep.py` | `results_rescored_v16.csv` (`SWEEP_REPORT`), tuning: `SWEEP_TUNE` |
 | Table 13 (TranAD, USAD) | `run_all_xjtu_fixed.py` (stage S5), `tranad_model.py`, `usad_model.py`, `s5_rescore_v16.py` | `results_rescored_v16.csv` (`S5_baseline`), `s5_rescored_v16.csv` |
-| Section 5.4 (matched subsample, Boiler) | `s2_matched.py` | `results_s2/` |
+| Section 5.4 (matched subsample) | `s2_matched.py` (`--time-masks time_masks.npz` for v16) | Boiler: `results_s2/`; SMAP_G-6toE-1: `results_s2_v16/` |
+| Table 14, Section 5.7 (scaler 2 × 2: AV / A / V / N0) | `paper_suite/norm_worker.py`, `paper_suite/norm_analyze.py` | `paper_suite/norm_tables/`, `cliptest_out/` |
+| Section 4.4 (rerun with the public code) | `paper_suite/repro.py` | `paper_suite/repro/repro_summary.csv` |
 | Fig. 5 (deciles) | `final_65_diagnose.py` | `diagnose_out/` |
 | Fig. 3–7 (drawing) | `make_paper_figures.py` | `figures_paper/` (generated) |
 
-Not included: the data of Table 14 (scaler settings A/V/N0) and Section 5.8 / Table 15 (robot fleet, data under NDA).
+Not included: Section 5.8 / Table 15 (robot fleet, data under NDA). The scripts in `code/paper_suite/` were run from a copy of this repository on the experiment machine (paths in `common.py`); their outputs are stored as listed.
 
 ### Conventions needed to reproduce the reported values
 
