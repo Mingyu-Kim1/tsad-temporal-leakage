@@ -1,0 +1,5 @@
+﻿pair,n_eval,frac_removed_exact,frac_removed_temporal,n_keep_temporal,pos_temporal,neg_temporal,gap_mult,purge_radius,evaluable,n_cells
+SMD_1-1to1-2,23595,0.0,0.016783216783216814,23199,1532,21667,5.0,499,True,60
+SMD_1-2to1-1,28380,0.0,0.013953488372092981,27984,3486,24498,5.0,499,True,60
+SMD_2-1to2-2,23601,0.0,0.016778950044489593,23205,3922,19283,5.0,499,True,60
+SMD_3-1to3-2,23604,0.0,0.016861548890018674,23206,1893,21313,5.0,499,True,60

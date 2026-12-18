@@ -8,21 +8,23 @@ When a sliding-window anomaly detector is adapted to a target unit with a small 
 
 1. **`leakage_audit/`** — a standalone, NumPy-only implementation of the audit and control used in the paper (exact-match control E1, time-span control E2(g), evaluability check). It does not depend on the experiment code and can be applied to any windowed experiment.
 2. **`code/`** — the full experiment and analysis pipeline.
-3. **`work/`** — the stored result tables from which every number in the paper is computed, and **`tools/verify_paper_numbers.py`**, which recomputes them (121 checks).
+3. **`work/`** — the stored result tables from which every number in the paper is computed, and **`tools/verify_paper_numbers.py`**, which recomputes them (304 checks).
+
+**Release `v1.0` (tag `v1.0-ress`) corresponds to manuscript version v16 (December 2026).** Earlier commits on `main` correspond to earlier drafts and give different values for some pairs (see *Changes from earlier drafts* below).
 
 ## Main results
 
 Leakage-controlled adaptation gain, E2(0), 14 scorable pairs x 15 seeds (Table 8 of the paper; recomputed by `tools/verify_paper_numbers.py`).
 
-| Method | Trainable params | Mean ΔAUROC | Win / tie / loss | Worst observed loss | Wilcoxon p |
-|---|---|---|---|---|---|
-| Adapter (input) | 357–3,607 | +0.008 | 11 / 2 / 1 | −0.0003 | 0.002 |
-| **Adapter (latent, 1%)** | 8,352 | **+0.037** | 11 / 2 / 1 | **−0.022** | 0.007 |
-| Adapter + self-refine | 8,352 | +0.031 | 10 / 2 / 2 | −0.008 | 0.013 |
-| Adapter (output) | 357–3,607 | +0.032 | 10 / 0 / 4 | −0.352 | 0.153 |
-| Full fine-tuning | 813,593–852,243 | +0.093 | 10 / 1 / 3 | −0.102 | 0.035 |
+| Method | Trainable params | Mean ΔAUROC [95% CI] | Median | Win / tie / loss | Worst observed loss | Wilcoxon p |
+|---|---|---|---|---|---|---|
+| Adapter (input) | 357–3,607 | +0.008 [0.004, 0.013] | +0.006 | 11 / 2 / 1 | −0.0003 | 0.002 |
+| **Adapter (latent, 1%)** | 8,352 | **+0.036** [0.012, 0.066] | +0.009 | 11 / 2 / 1 | **−0.022** | 0.007 |
+| Adapter + self-refine | 8,352 | +0.031 [0.012, 0.052] | +0.007 | 10 / 2 / 2 | −0.008 | 0.013 |
+| Adapter (output) | 357–3,607 | +0.032 [−0.053, 0.112] | +0.042 | 10 / 0 / 4 | −0.352 | 0.153 |
+| Full fine-tuning | 813,593–852,243 | +0.090 [0.022, 0.162] | +0.062 | 10 / 1 / 3 | −0.102 | 0.035 |
 
-Leakage audit (Table 3): adaptation and evaluation windows share time spans in 16 of 23 pairs; in 9 pairs no scorable windows remain after control. The 0.310 AUROC contamination loss of full fine-tuning on Boiler (E0) is not observed under time-span control (E2).
+Leakage audit (Table 3): adaptation and evaluation windows share time spans in 15 of 23 pairs, and 9 of these have no scorable windows left after control. Without control, the contamination slope of full fine-tuning on Boiler (ρ 0 → 20%) is −0.312; under time-span control it is −0.002 (Table 7).
 
 ## Quick start
 
@@ -62,46 +64,57 @@ work/                   working directory: stored results (data/ is not included
 
 ## Reproducing the experiments
 
-Download the public datasets into `work/data/` as described in `work/data/README.md` (XJTU-SY, PHM 2012 / PRONOSTIA, the preprocessed Boiler release of Cai et al. 2021, SMD, MSL), then
+Download the public datasets into `work/data/` as described in `work/data/README.md` (XJTU-SY, PHM 2012 / PRONOSTIA, the preprocessed Boiler release of Cai et al. 2021, SMD, MSL/SMAP), then
 
 ```bash
 python run.py preprocess_xjtu_sy.py
 python run.py final_20_run.py --plan            # list the jobs
 python run.py --kmp final_20_run.py --all       # experiments (--kmp: Windows OpenMP workaround)
-python run.py final_35_rescore.py --gap-mult 1  # E1 / E2 rescoring (2 -> g = L, 5 -> g = 4L)
-python run.py final_95_final_analysis.py        # tables A1–A8
-python run.py make_paper_figures.py             # Fig. 3–7 from the stored results
+bash tools/run_v16.sh                           # E1 / E2(g) on raw time indices, g = 0, L, 4L (no training)
+python run.py make_paper_figures.py             # data of Fig. 3-7 from the stored results
 ```
 
-| Paper | Script (`code/`) | Stored result (`work/`) |
+`tools/run_v16.sh` needs the score dumps written by the runs (`jobs_out/final/*/scores_dump`), which are not in the repository because of their size; its outputs are stored in `work/` and checked by `tools/verify_paper_numbers.py`.
+
+| Paper (v16) | Script (`code/`) | Stored result (`work/`) |
 |---|---|---|
-| Table 3, A.1 (leakage audit) | `final_95_final_analysis.py`, `leakage_audit/` | `tables_final/A1_leakage_audit.csv`, `rescore_summary.csv` |
-| Table 4, Fig. 3 (IN/OUT) | `final_45_leakage_mechanism.py`, `final_80_figures.py` | `mechanism_merged.csv` |
-| Table 5, 6, 7 (slopes) | `final_95_final_analysis.py` | `tables_final/A2_*.csv`, `A3_*.csv` |
-| Table 7–9, 12–14 (gains) | `final_35_rescore.py`, `a0`–`a2_*.py`, `seed_expansion_full.py` | `core_results_seed15/` |
-| Table 10, Fig. 6 (capacity) | `final_70_sweep.py`, `final_90_reliability.py` | `tables_final/R3_pareto_report.csv` |
-| Table 11 (TranAD, USAD) | `run_all_xjtu_fixed.py` (stage S5), `tranad_model.py`, `final_95_final_analysis.py` | `tables_final/A6_external_baseline.csv` |
-| Table 15 (ranking region) | `run_analysis.py`, `a4_*.py` | `results_a4_new/` |
-| Section 5.6 (matched subsample) | `s2_matched.py` | `results_s2/` |
-| Fig. 7 (deciles) | `final_65_diagnose.py` | `diagnose_out/` |
+| Table 3 (leakage audit) | `make_time_masks.py`, `final_36_rescore_timeidx.py`, `leakage_audit/` | `rescore_summary_v16.csv`, `time_mask_check.csv`, `tables_final/A1_leakage_audit.csv` |
+| Table 4, Fig. 3 (IN / OUT of the pool span) | `final_45_leakage_mechanism.py` | `mechanism_merged.csv` |
+| Tables 5–7 (slopes, gains by definition) | `final_36_rescore_timeidx.py` | `results_rescored_v16.csv` (S2 and S1 run folders) |
+| Table 8, Fig. 6 (gain at ρ = 0) | `final_36_rescore_timeidx.py`, `a1_target_sensitivity.py` (CI) | `results_rescored_v16.csv` (S1) |
+| Table 9 (purge gap g = 0, L, 4L) | `final_36_rescore_timeidx.py --gap-mult 1/2/5` | `results_rescored{,_g2L,_g5L}_v16.csv`, `rescore_summary*_v16.csv` |
+| Fig. 4, Section 5.5 slopes by g (13 pairs) | `final_36_rescore_timeidx.py` on the SMD rerun | `results_rescored*_v16.csv` + `results_rescored*_smd_v16.csv`, `jobs_out/final/S2_dump_smd/` |
+| Table 10 (robustness) | `a1_target_sensitivity.py`, `a2_detector_valid_subset.py` | `results_rescored_v16.csv` (S1) |
+| Table 11 (ranking region) | `a4_rank_v16.py` | `results_a4_v16/` |
+| Table 12, Fig. 7 (capacity) | `final_70_sweep.py` | `results_rescored_v16.csv` (`SWEEP_REPORT`), tuning: `SWEEP_TUNE` |
+| Table 13 (TranAD, USAD) | `run_all_xjtu_fixed.py` (stage S5), `tranad_model.py`, `usad_model.py`, `s5_rescore_v16.py` | `results_rescored_v16.csv` (`S5_baseline`), `s5_rescored_v16.csv` |
+| Section 5.4 (matched subsample, Boiler) | `s2_matched.py` | `results_s2/` |
+| Fig. 5 (deciles) | `final_65_diagnose.py` | `diagnose_out/` |
 | Fig. 3–7 (drawing) | `make_paper_figures.py` | `figures_paper/` (generated) |
-| Table C.1, C.2 | `final_66_cliptest.py` | `cliptest_out/` |
+
+Not included: the data of Table 14 (scaler settings A/V/N0) and Section 5.8 / Table 15 (robot fleet, data under NDA).
 
 ### Conventions needed to reproduce the reported values
 
-- Primary metric `auroc_nopool_temporal` = E2(0). For the seven pairs with zero removal (SMD 4, MSL 3) E2 equals E0, so missing E2 cells are filled with `auroc`; missing E2 cells of pairs with overlap are excluded, not filled.
-- Seeds: S1 (main results) 0–14; S2 contamination curves, S5 external methods and the capacity sweep 0–2 (`code/paths.py`).
-- `results_rescored_g2L.csv` / `_g5L.csv` correspond to purge gaps g = L and g = 4L.
+- Primary metric `auroc_nopool_temporal` = E2(0); E1 = `auroc_nopool_exact`; E0 = `auroc`. In pairs where the mask removes nothing, a missing E1/E2 cell equals E0 and is filled with `auroc`; missing cells of pairs with removed windows are excluded, not filled.
+- Every difference (method − no adaptation, ρ1 − ρ0) is formed within each (pair, seed) cell valid for both terms, then averaged over seeds; statistics are computed over pairs. Ties: |ΔAUROC| ≤ 1e-4.
+- Run folders (column `__src`): S1 = `S1_main`, `MSL_S1`, `BOILER6_S1`; S2 = `S2_main`, `MSL_S2`, `BOILER6_S2`, with the rows of `S2_dump_main` (Boiler_1to2, 2to3, 3to1 rerun with score dumps) replacing the corresponding `S2_main` rows. For g = L and 4L the four SMD pairs of S2 come from `S2_dump_smd`, whose AUROC equals `S2_main` in all 240 cells.
+- Seeds: S1 0–14; S2, S5 and the capacity sweep 0–2 (`code/paths.py`).
+- `_g2L` / `_g5L` files correspond to purge gaps g = L and g = 4L.
+- Pair names keep the original code prefix: `MSL_G-6toE-1` and `MSL_G-6toE-13` are the SMAP pairs of the paper.
 - `adapter_latent` is the proposed configuration; `adapter_isca` is "Adapter + self-refine" in the paper.
-- Ties: |ΔAUROC| ≤ 1e-4.
+
+### Changes from earlier drafts
+
+E1 and E2(g) are now computed by `final_36_rescore_timeidx.py` from masks built on raw time indices (`make_time_masks.py`). Earlier drafts used `final_35_rescore.py`, which dilated window-hash matches; that gives the same masks for Boiler but treated the 122 repeated windows of SMAP_G-6toE-1 as a shared time span (797 windows). The files `results_rescored.csv`, `core_results_seed15/` and `tables_final/` are kept for traceability but are not the source of the v16 numbers; `code/check_v16_rescore.py` shows that the two rescorings agree in every S1 cell outside SMAP_G-6toE-1.
 
 ## Data availability
 
-The piping-system data used for the sim-to-real pair were provided under a non-disclosure agreement and are not included, nor is the channel correspondence. That pair is unscorable under time-span control and does not enter the main results. All other datasets are public.
+The piping-system data of the sim-to-real pair and the robot-fleet data of Section 5.8 were provided under non-disclosure agreements and are not included, nor is the channel correspondence. The sim-to-real pair is non-evaluable under time-span control and does not enter the main results. All other datasets are public.
 
 ## Environment
 
-Python 3.13, PyTorch 2.11 (CUDA 12.8) on Windows. See `requirements.txt`.
+Python 3.13, PyTorch 2.11 (CUDA 12.8) on Windows for the experiments; the verification and figure scripts need only NumPy, pandas, SciPy and Matplotlib. See `requirements.txt`.
 
 ## Pre-trained models
 

@@ -1,220 +1,421 @@
 #!/usr/bin/env python3
-"""verify_paper_numbers.py
-논문(RESS 투고본 v3) 핵심 수치를 저장된 결과 CSV에서 다시 계산해 대조한다.
-재학습 없음. GPU 불필요.
+"""verify_paper_numbers.py  (release v1.0, manuscript v16)
 
-실행 (저장소 루트에서):
-    python tools/verify_paper_numbers.py
-    python tools/verify_paper_numbers.py --root .   # 다른 위치일 때
+Recomputes the numbers of the paper's tables from the stored results in work/ and compares them
+with the published values. No training, no GPU, no raw data.
 
-집계 규칙 (논문과 동일하게 맞추는 데 필요한 부분)
-  - 주 지표: auroc_nopool_temporal (E2)
-  - 제거율 0 인 pair(SMD 4, MSL 3)는 E2 = E0 이므로 E2 가 비어 있으면 auroc 로 채운다.
-  - 제거율 > 0 인 pair(Boiler 6, MSL_G-6toE-1)에서 E2 가 비어 있는 셀은 채우지 않고 제외한다.
-    (auroc 로 채우면 누수가 섞여 Boiler_3to1 무적응 AUROC 가 0.343 -> 0.338 로 바뀌고
-     Full FT 평균이 +0.093 -> +0.096 으로 바뀐다.)
-  - seed 평균 -> pair 평균 -> source_only 대비 차이 -> pair 단위 Wilcoxon
-  - |gain| <= 1e-4 는 tie
+    python tools/verify_paper_numbers.py            # from the repository root
+    python tools/verify_paper_numbers.py --root DIR
+
+Conventions (Section 4.3 of the paper)
+  * E0 = auroc, E1 = auroc_nopool_exact, E2(g) = auroc_nopool_temporal of the rescoring with purge gap g.
+    E1 and E2(g) come from final_36_rescore_timeidx.py, which builds the masks on the raw time index
+    (make_time_masks.py -> time_masks.npz).
+  * In pairs where the mask removes nothing, a missing E1/E2 cell equals E0 and is filled with auroc;
+    in pairs with removed windows, missing cells are excluded.
+  * Differences (method - no adaptation, rho1 - rho0) are formed within each (pair, seed) cell valid for
+    both terms, averaged over seeds, then summarised over pairs. Ties: |delta| <= 1e-4.
+  * Run folders: S1 = S1_main + MSL_S1 + BOILER6_S1; S2 = S2_main + MSL_S2 + BOILER6_S2, with the three
+    Boiler pairs rerun with score dumps (S2_dump_main) replacing their S2_main rows; for purge gaps
+    g = L, 4L the four SMD pairs come from their rerun with score dumps (S2_dump_smd, AUROC identical
+    to S2_main in all 240 cells).
+  * Pair names in the result files keep the original prefix: MSL_G-6toE-1 and MSL_G-6toE-13 are the
+    SMAP pairs of the paper.
 """
+from __future__ import annotations
+
 import argparse
+import re
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
+
 import numpy as np
 import pandas as pd
 from scipy.stats import wilcoxon
 
 FIELD = ("PB", "XB", "Sim")
-METHODS = ["adapter_input", "adapter_latent", "adapter_isca", "adapter_output", "full_ft"]
 TIE = 1e-4
+K = ["stage", "pair", "seed", "method", "contam"]
+S1SRC = {"S1_main", "MSL_S1", "BOILER6_S1"}
+S2SRC = {"S2_main", "MSL_S2", "BOILER6_S2", "S2_dump_main"}
+RESULTS = []
 
 
-def load(path):
-    d = pd.read_csv(path, low_memory=False)
-    return d[(d.stage == "S1") & ~d.pair.str.startswith(FIELD)].copy()
+def check(label, got, want, dec=3):
+    """Passes when the recomputed value, rounded as printed in the paper (dec decimals), equals it."""
+    if isinstance(want, str):
+        ok = got == want
+        RESULTS.append(ok)
+        print(f"  [{'OK' if ok else 'XX'}] {label:58s} got {got}   paper {want}")
+        return
+    r = float(np.round(got, dec)) if np.isfinite(got) else np.nan
+    ok = bool(np.isfinite(r)) and abs(r - want) < 10 ** -(dec + 3)
+    RESULTS.append(ok)
+    print(f"  [{'OK' if ok else 'XX'}] {label:58s} got {got:+.{dec + 2}f}  paper {want:+.{dec}f}")
 
 
-def pair_gain(d, metric):
-    if metric == "auroc":
-        d["m"] = d["auroc"]
-    else:
-        frac = "frac_removed_temporal" if metric == "auroc_nopool_temporal" else "frac_removed_exact"
-        zero = d.groupby("pair")[frac].transform("first").fillna(0) == 0
-        d["m"] = np.where(zero & d[metric].isna(), d["auroc"], d[metric])
-    pm = d.groupby(["pair", "method"])["m"].mean().unstack()
-    return pm.sub(pm["source_only"], axis=0), pm["source_only"]
+def folder(d):
+    return d["__src"].astype(str).str.replace("\\", "/", regex=False).str.split("/").str[-2]
 
 
-def summary(g):
-    return dict(mean=g.mean(), median=g.median(), win=int((g > TIE).sum()),
+def metric(d, col):
+    if col == "auroc":
+        return d["auroc"].to_numpy()
+    frac = "frac_removed_temporal" if col.startswith("auroc_nopool_temporal") else "frac_removed_exact"
+    zero = d.groupby("pair")[frac].transform("max").fillna(0) <= 1e-12
+    return np.where(zero & d[col].isna(), d["auroc"], d[col])
+
+
+def gains(d, col):
+    d = d.copy()
+    d["v"] = metric(d, col)
+    c = d.pivot_table(index=["pair", "seed"], columns="method", values="v")
+    g = c.sub(c["source_only"], axis=0).drop(columns="source_only")
+    return g.groupby(level=0).mean()
+
+
+def summ(g):
+    g = g.dropna()
+    return dict(n=len(g), mean=g.mean(), median=g.median(), win=int((g > TIE).sum()),
                 tie=int((g.abs() <= TIE).sum()), loss=int((g < -TIE).sum()),
-                worst=g.min(), p=wilcoxon(g).pvalue, n=len(g))
+                worst=g.min(), p=wilcoxon(g).pvalue)
 
 
-CHECKS = []
+def slope(d, col, method, r0, r1):
+    d = d[d.method == method].copy()
+    d["v"] = metric(d, col)
+    p = d.pivot_table(index=["pair", "seed"], columns="contam", values="v")
+    return (p[r1] - p[r0]).dropna().groupby(level=0).mean().mean()
 
 
-def check(label, got, want, tol):
-    ok = abs(got - want) <= tol
-    CHECKS.append(ok)
-    print(f"  [{'OK ' if ok else 'XX '}] {label:48s} got {got:+.4f}  paper {want:+.4f}")
+def ls_slope(d, col, method):
+    """Least-squares slope of AUROC on rho over 0-40% per (pair, seed), averaged over seeds."""
+    x = d[d.method == method].copy()
+    x["v"] = metric(x, col)
+    out = {}
+    for (p, s), g in x.dropna(subset=["v"]).groupby(["pair", "seed"]):
+        if g.contam.nunique() == 5:
+            out.setdefault(p, []).append(np.polyfit(g.contam, g.v, 1)[0])
+    return pd.Series({p: np.mean(b) for p, b in out.items()})
+
+
+def stage(d, st, src, field=False):
+    x = d[(d.stage == st) & folder(d).isin(src)]
+    if not field:
+        x = x[~x.pair.str.startswith(FIELD)]
+    return x.drop_duplicates(K) if st != "S2" else x
+
+
+def s2(d):
+    x = d[(d.stage == "S2") & folder(d).isin(S2SRC) & ~d.pair.str.startswith(FIELD)].copy()
+    x["_dump"] = folder(x) == "S2_dump_main"
+    return x.sort_values("_dump", ascending=False).drop_duplicates(K).drop(columns="_dump")
+
+
+def target(p):
+    m = re.match(r"(\w+?)_(.+)to(.+)$", p)
+    return f"{m.group(1)}_{m.group(3)}"
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=".")
-    a = ap.parse_args()
-    R = Path(a.root) / "work"
-    s15 = R / "core_results_seed15"
+    W = Path(ap.parse_args().root) / "work"
+    rd = lambda f: pd.read_csv(W / f, low_memory=False)
+    v0, vL, v4 = rd("results_rescored_v16.csv"), rd("results_rescored_g2L_v16.csv"), rd("results_rescored_g5L_v16.csv")
+    S1 = stage(v0, "S1", S1SRC)
 
-    print("== Table 3 / A.3  누수 감사 (tables_final/A1_leakage_audit.csv)")
-    au = pd.read_csv(R / "tables_final" / "A1_leakage_audit.csv")
-    overlap = int((au.frac_win_leaked > 0).sum())
-    unscorable = int((~au.evaluable.astype(bool)).sum())
-    check("overlap pairs (16/23)", overlap, 16, 0)
-    check("unscorable pairs (9)", unscorable, 9, 0)
-    b = au[au.dataset == "Boiler"].frac_win_leaked
-    check("Boiler removal min (20.0%)", b.min(), 0.2002, 5e-4)
-    check("Boiler removal max (80.1%)", b.max(), 0.8009, 5e-4)
+    print("== Table 3  overlap between pool and evaluation set (rescore_summary_v16.csv, time_mask_check.csv)")
+    rs = rd("rescore_summary_v16.csv")
+    au = rd("tables_final/A1_leakage_audit.csv")
+    fld = rs[rs.pair.str.startswith(FIELD)]
+    check("pairs with time-span overlap (E2 removes more than E1)",
+          float((rs.frac_removed_temporal > rs.frac_removed_exact + 1e-9).sum()), 15, 0)
+    check("non-evaluable pairs", float((~rs.evaluable.astype(bool)).sum()), 9, 0)
+    check("pairs with any removed window (15 + SMAP_G-6toE-1)", float((rs.frac_removed_temporal > 0).sum()), 16, 0)
+    check("field pairs E1 removal (min)", fld.frac_removed_exact.min(), 0.200)
+    check("field pairs E2 removal", fld.frac_removed_temporal.min(), 1.0, 0)
+    b4 = rs[rs.pair.isin(["Boiler_1to2", "Boiler_2to1", "Boiler_3to1", "Boiler_3to2"])]
+    check("Boiler x4 E1 removal", b4.frac_removed_exact.mean(), 0.160)
+    check("Boiler x4 E2 removal", b4.frac_removed_temporal.mean(), 0.801)
+    a4 = au.set_index("pair").loc[b4.pair]
+    check("Boiler x4 anomalies in leaked span (min)", a4.frac_pos_leaked.min(), 0.640)
+    check("Boiler x4 anomalies in leaked span (max)", a4.frac_pos_leaked.max(), 0.912)
+    b2 = rs[rs.pair.isin(["Boiler_1to3", "Boiler_2to3"])]
+    check("Boiler x2 E1 removal", b2.frac_removed_exact.mean(), 0.040)
+    check("Boiler x2 E2 removal", b2.frac_removed_temporal.mean(), 0.200)
+    check("Boiler x2 anomalies in leaked span", au.set_index("pair").loc["Boiler_1to3"].frac_pos_leaked, 0.849)
+    sm = rs.set_index("pair").loc["MSL_G-6toE-1"]
+    check("SMAP_G-6toE-1 E1 removal", sm.frac_removed_exact, 0.014)
+    check("SMAP_G-6toE-1 E2 removal", sm.frac_removed_temporal, 0.014)
+    check("SMAP_G-6toE-1 removed windows", float(sm.n_eval - sm.n_keep_temporal), 122, 0)
+    tm = rd("time_mask_check.csv")
+    t1 = tm[(tm.pairs == "MSL_G-6toE-1") & (tm.g == 0)].iloc[0]
+    pos_all = au.set_index("pair").loc["MSL_G-6toE-1"][["pos_in", "pos_out"]].sum()
+    check("SMAP_G-6toE-1 anomalies in leaked span", 1 - t1.pos_kept / pos_all, 0.047)
+    z7 = rs[rs.pair.str.startswith(("SMD", "MSL")) & (rs.pair != "MSL_G-6toE-1")]
+    check("SMD x4, MSL x2, SMAP x1 E2 removal", z7.frac_removed_temporal.max(), 0.0, 0)
+    check("E1 masks equal the stored masks (11 targets x 3 gaps)", float(tm.exact_equals_stored.all()), 1.0, 0)
 
-    print("== Table 8  ΔAUROC E2(0), 14 pairs, 15 seeds")
-    g, base = pair_gain(load(s15 / "results_rescored.csv"), "auroc_nopool_temporal")
-    want = {"adapter_input": (0.008, -0.0003, 0.002), "adapter_latent": (0.037, -0.022, 0.007),
-            "adapter_isca": (0.031, -0.008, 0.013), "adapter_output": (0.032, -0.352, 0.153),
-            "full_ft": (0.093, -0.102, 0.035)}
-    for m, (mu, wo, p) in want.items():
-        s = summary(g[m])
-        print(f"  {m:15s} {s['mean']:+.4f} [{s['median']:+.4f}] {s['win']}/{s['tie']}/{s['loss']} worst {s['worst']:+.4f} p {s['p']:.3f}")
-        check(f"{m} mean", s["mean"], mu, 6e-4)
-        check(f"{m} worst", s["worst"], wo, 6e-4)
-        check(f"{m} p", s["p"], p, 6e-4)
-    print("  pre-adaptation AUROC < 0.5:", base[base < 0.5].round(3).to_dict())
+    print("== Table 4  AUROC change rho 0 -> 40% by partition (mechanism_merged.csv, Boiler, 3 seeds)")
+    mm = rd("mechanism_merged.csv")
+    mb = mm[(mm.stage == "S2") & mm.pair.str.startswith("Boiler")]
+    T4 = {"source_only": (0.599, 0.599, 0.500, 0.500), "adapter_latent": (0.716, 0.555, 0.540, 0.553),
+          "adapter_isca": (0.698, 0.584, 0.545, 0.549), "full_ft": (0.808, 0.443, 0.558, 0.552)}
+    for m, w in T4.items():
+        x = mb[mb.method == m]
+        for j, col in enumerate(["auroc_in", "auroc_out"]):
+            p = x.pivot_table(index=["pair", "seed"], columns="contam", values=col)[[0.0, 0.4]].dropna()
+            check(f"{m} {col} rho=0", p[0.0].mean(), w[2 * j])
+            check(f"{m} {col} rho=0.4", p[0.4].mean(), w[2 * j + 1])
+            if m == "full_ft":
+                check(f"{m} {col} cells (5 pairs x 3 seeds)", len(p), 15, 0)
 
-    print("== Table 14  detection-valid pairs (no-adapt AUROC >= 0.5)")
-    v = base >= 0.5
-    for m, (mu, p) in {"adapter_latent": (0.024, 0.084), "full_ft": (0.056, 0.432)}.items():
-        s = summary(g[m][v])
-        check(f"{m} mean (n={s['n']})", s["mean"], mu, 6e-4)
-        check(f"{m} p", s["p"], p, 6e-4)
+    print("== Table 5  slopes rho 0 -> 20% without control (E0)")
+    S2 = s2(v0)
+    T5 = {"adapter_latent": (-0.107, 0.005, 0.000), "adapter_isca": (-0.065, 0.003, 0.008), "full_ft": (-0.312, -0.028, -0.007)}
+    for m, w in T5.items():
+        for ds, val in zip(("Boiler", "SMD", "MSL"), w):
+            check(f"{m} {ds}", slope(S2[S2.pair.str.startswith(ds)], "auroc", m, 0.0, 0.2), val)
 
-    print("== Table 13  target-level (Boiler pairs sharing a target averaged)")
-    tgt = g.index.map(lambda p: "Boiler_t" + p[-1] if p.startswith("Boiler") else p)
-    for m, (mu, p) in {"adapter_latent": (0.036, 0.024), "full_ft": (0.096, 0.148)}.items():
-        gt = g[m].groupby(tgt).mean()
-        s = summary(gt)
-        check(f"{m} mean (n={s['n']})", s["mean"], mu, 6e-4)
-        check(f"{m} p", s["p"], p, 2e-3)
+    print("== Table 6  slopes rho 5 -> 40% (Boiler)")
+    B = S2[S2.pair.str.startswith("Boiler")]
+    T6 = {"adapter_latent": (-0.088, -0.084, 0.002), "adapter_isca": (-0.072, -0.069, 0.001), "full_ft": (-0.118, -0.112, -0.010)}
+    for m, w in T6.items():
+        for col, val in zip(("auroc", "auroc_nopool_exact", "auroc_nopool_temporal"), w):
+            check(f"{m} {col}", slope(B, col, m, 0.05, 0.4), val)
 
-    print("== Table 7  adaptation gain by leakage definition (15 seeds)")
-    d15 = load(s15 / "results_rescored.csv")
-    for metric, w in [("auroc", (0.061, 0.127)), ("auroc_nopool_exact", (0.060, 0.127)),
-                      ("auroc_nopool_temporal", (0.037, 0.093))]:
-        gg, _ = pair_gain(d15.copy(), metric)
-        check(f"{metric} latent", gg["adapter_latent"].mean(), w[0], 6e-4)
-        check(f"{metric} full_ft", gg["full_ft"].mean(), w[1], 6e-4)
+    print("== Table 7  slope (Boiler, rho 0 -> 20%) and gain (14 pairs, 15 seeds) by definition")
+    T7s = {"adapter_latent": (-0.107, -0.102, 0.012), "adapter_isca": (-0.065, -0.063, 0.007), "full_ft": (-0.312, -0.301, -0.002)}
+    for m, w in T7s.items():
+        for col, val in zip(("auroc", "auroc_nopool_exact", "auroc_nopool_temporal"), w):
+            check(f"slope {m} {col}", slope(B, col, m, 0.0, 0.2), val)
+    T7g = {"adapter_input": ((0.019, 0.002), (0.019, 0.002), (0.008, 0.002)),
+           "adapter_latent": ((0.061, 0.004), (0.060, 0.004), (0.036, 0.007)),
+           "adapter_isca": ((0.050, 0.002), (0.049, 0.002), (0.031, 0.013)),
+           "full_ft": ((0.127, 0.030), (0.127, 0.030), (0.090, 0.035))}
+    for col, k in zip(("auroc", "auroc_nopool_exact", "auroc_nopool_temporal"), range(3)):
+        G = gains(S1, col)
+        for m, w in T7g.items():
+            s = summ(G[m])
+            check(f"gain {m} {col} mean", s["mean"], w[k][0])
+            check(f"gain {m} {col} p", s["p"], w[k][1])
 
-    print("== Table 9  purge gap (results_rescored_g2L = g=L, g5L = g=4L)")
-    for f, w in [("results_rescored_g2L.csv", (0.034, 0.087)), ("results_rescored_g5L.csv", (0.028, 0.060))]:
-        gg, _ = pair_gain(load(s15 / f), "auroc_nopool_temporal")
-        check(f"{f} latent", gg["adapter_latent"].mean(), w[0], 6e-4)
-        check(f"{f} full_ft", gg["full_ft"].mean(), w[1], 6e-4)
+    print("== Table 8  gains at rho = 0 under E2(0), 14 pairs, 15 seeds")
+    G = gains(S1, "auroc_nopool_temporal")
+    T8 = {"adapter_input": (0.008, 0.004, 0.013, 0.006, "11/2/1", -0.0003, 0.002),
+          "adapter_latent": (0.036, 0.012, 0.066, 0.009, "11/2/1", -0.022, 0.007),
+          "adapter_isca": (0.031, 0.012, 0.052, 0.007, "10/2/2", -0.008, 0.013),
+          "adapter_output": (0.032, -0.053, 0.112, 0.042, "10/0/4", -0.352, 0.153),
+          "full_ft": (0.090, 0.022, 0.162, 0.062, "10/1/3", -0.102, 0.035)}
+    ci = bootstrap_ci(G, W.parent)
+    for m, w in T8.items():
+        s = summ(G[m])
+        check(f"{m} mean", s["mean"], w[0])
+        check(f"{m} 95% CI low", ci[m][0], w[1])
+        check(f"{m} 95% CI high", ci[m][1], w[2])
+        check(f"{m} median", s["median"], w[3])
+        check(f"{m} win/tie/loss", f"{s['win']}/{s['tie']}/{s['loss']}", w[4])
+        check(f"{m} worst pair", s["worst"], w[5], 4 if abs(w[5]) < 0.001 else 3)
+        check(f"{m} p", s["p"], w[6])
+    c = S1.assign(v=metric(S1, "auroc_nopool_temporal")).pivot_table(index=["pair", "seed"], columns="method", values="v")
+    valid = c.drop(columns="source_only").notna().mul(c["source_only"].notna(), axis=0).groupby(level=0).sum()
+    short = valid[valid.min(axis=1) < 15]
+    check("pairs with fewer than 15 valid seeds", float(len(short)), 3, 0)
+    check("valid seeds in those pairs (min over methods)", float(short.values.min()), 13, 0)
+    check("valid seeds in those pairs (max over methods)", float(short.values.max()), 14, 0)
 
-    print("== Table 5 / 7  contamination slope rho 0->20 (5 seeds, tables_final/A2)")
-    a2 = pd.read_csv(R / "tables_final" / "A2_negative_control.csv")
-    def slope(metric, method, ds):
-        r = a2[(a2.metric == metric) & (a2.method == method) & (a2.dataset == ds)]
-        return float(r.delta_0_to_20.iloc[0])
-    for metric, method, ds, want in [
-            ("auroc", "full_ft", "Boiler", -0.310), ("auroc_nopool_exact", "full_ft", "Boiler", -0.299),
-            ("auroc_nopool_temporal", "full_ft", "Boiler", 0.000), ("auroc", "adapter_latent", "Boiler", -0.107),
-            ("auroc_nopool_exact", "adapter_latent", "Boiler", -0.102), ("auroc_nopool_temporal", "adapter_latent", "Boiler", 0.013),
-            ("auroc", "full_ft", "SMD", -0.028), ("auroc", "full_ft", "MSL", -0.007)]:
-        check(f"slope {metric} {method} {ds}", slope(metric, method, ds), want, 6e-4)
+    print("== Table 9  gains by purge gap g (raw-time masks)")
+    for tag, d, kept, wl, wf in [("0", v0, 339697, (0.036, "11/1", 0.007), (0.090, "10/3", 0.035)),
+                                 ("L", vL, 338318, (0.037, "11/1", 0.007), (0.088, "10/3", 0.035)),
+                                 ("4L", v4, 334118, (0.037, "11/1", 0.005), (0.088, "10/3", 0.035))]:
+        sfx = {"0": "", "L": "_g2L", "4L": "_g5L"}[tag]
+        r = rd(f"rescore_summary{sfx}_v16.csv")
+        check(f"g={tag} evaluation windows kept", float(r[~r.pair.str.startswith(FIELD)].n_keep_temporal.sum()), kept, 0)
+        Gg = gains(stage(d, "S1", S1SRC), "auroc_nopool_temporal")
+        for m, w in (("adapter_latent", wl), ("full_ft", wf)):
+            s = summ(Gg[m])
+            check(f"g={tag} {m} mean", s["mean"], w[0])
+            check(f"g={tag} {m} improved/degraded", f"{s['win']}/{s['loss']}", w[1])
+            check(f"g={tag} {m} p", s["p"], w[2])
+        if tag == "4L":
+            ci4 = bootstrap_ci(Gg, W.parent)
+            check("g=4L full_ft 95% CI low (text: +0.020)", ci4["full_ft"][0], 0.020)
 
-    print("== Section 5.6  matched subsample (results_s2/s2_slopes.csv, Boiler 6)")
-    s2 = pd.read_csv(R / "results_s2" / "s2_slopes.csv")
-    bb = s2[s2.pair.str.startswith("Boiler")].groupby("method")[["slope_E0", "slope_E2", "slope_E0_matched"]].mean()
-    check("latent slope E0", bb.loc["adapter_latent", "slope_E0"], -0.311, 6e-4)
-    check("latent slope E2", bb.loc["adapter_latent", "slope_E2"], 0.022, 6e-4)
-    check("full_ft slope E0", bb.loc["full_ft", "slope_E0"], -0.670, 6e-4)
+    print("== Section 5.5  contamination slopes by purge gap (13 pairs, rho 0 -> 20%, E2(g))")
+    want = {"adapter_latent": (0.0071, 0.0071, 0.0068), "full_ft": (-0.0118, -0.0106, -0.0100)}
+    for k, (d, sfx) in enumerate([(v0, ""), (vL, "_g2L"), (v4, "_g5L")]):
+        x = s2(d)
+        smd = rd(f"results_rescored{sfx}_smd_v16.csv")
+        x = pd.concat([x[~x.pair.str.startswith("SMD")], smd[[c for c in smd.columns if c in x.columns]]])
+        x = x[x.pair != "Boiler_3to2"]
+        for m, w in want.items():
+            check(f"g={['0', 'L', '4L'][k]} {m} (13 pairs)", slope(x, "auroc_nopool_temporal", m, 0.0, 0.2), w[k], 4)
+    sm0 = rd("results_rescored_smd_v16.csv").merge(s2(v0)[K + ["auroc"]], on=K, suffixes=("", "_main"))
+    check("SMD rerun AUROC identical to S2_main (max |diff|, 240 cells)", float((sm0.auroc - sm0.auroc_main).abs().max()), 0.0, 0)
+    check("SMD rerun cells", float(len(sm0)), 240, 0)
 
-    print("== Table 2  target-train anomaly ratio of Boiler (1.44–33.94%)")
-    ds = pd.read_csv(R / "dataset_stats.csv")
-    b = ds[ds.pair.str.startswith("Boiler")].point_anom_ratio_tgt_train
-    check("Boiler min", b.min(), 0.0144, 1e-4)
-    check("Boiler max", b.max(), 0.3394, 1e-4)
+    print("== Table 10  robustness of the gain (E2(0))")
+    T = G.groupby(G.index.map(target)).mean()
+    S1v = S1.copy()
+    S1v["v"] = metric(S1v, "auroc_nopool_temporal")
+    base = S1v[S1v.method == "source_only"].groupby("pair").v.mean()
+    G5 = gains(S1[S1.seed < 5], "auroc_nopool_temporal")
+    rows = {"adapter_latent": [("targets", T, (11, 0.036, 0.007, "8/2/1", None, 0.024)),
+                               ("AUROC>=0.5", G.loc[base[base >= 0.5].index], (10, 0.024, 0.007, "7/2/1", -0.022, 0.084)),
+                               ("5 seeds", G5, (14, 0.037, 0.011, "10/2/2", -0.009, 0.004))],
+            "full_ft": [("targets", T, (11, 0.092, 0.057, "7/1/3", None, 0.147)),
+                        ("AUROC>=0.5", G.loc[base[base >= 0.5].index], (10, 0.056, 0.009, "6/1/3", -0.102, 0.432)),
+                        ("5 seeds", G5, (14, 0.092, 0.061, "10/0/4", -0.104, 0.030))]}
+    for m, lst in rows.items():
+        for name, g, w in lst:
+            s = summ(g[m])
+            check(f"{m} {name} n", float(s["n"]), w[0], 0)
+            check(f"{m} {name} mean", s["mean"], w[1])
+            check(f"{m} {name} median", s["median"], w[2])
+            check(f"{m} {name} win/tie/loss", f"{s['win']}/{s['tie']}/{s['loss']}", w[3])
+            if w[4] is not None:
+                check(f"{m} {name} worst", s["worst"], w[4])
+            check(f"{m} {name} p", s["p"], w[5])
 
-    print("== Table 3  E1 removal / leaked anomaly share (rescore_summary, A1)")
-    rs = pd.read_csv(R / "rescore_summary.csv").set_index("pair")
-    a1 = au.set_index("pair")
-    check("Boiler_1to2 E1 (16.0%)", rs.loc["Boiler_1to2", "frac_removed_exact"], 0.160, 5e-4)
-    check("Boiler_1to3 E1 (4.0%)", rs.loc["Boiler_1to3", "frac_removed_exact"], 0.040, 5e-4)
-    check("MSL_G-6toE-1 E1 (1.4%)", rs.loc["MSL_G-6toE-1", "frac_removed_exact"], 0.014, 6e-4)
-    check("MSL_G-6toE-1 E2 (9.5%)", rs.loc["MSL_G-6toE-1", "frac_removed_temporal"], 0.095, 6e-4)
-    check("field E1 (20.0%)", rs.loc["Sim2Real", "frac_removed_exact"], 0.200, 6e-4)
-    big = a1.loc[["Boiler_1to2", "Boiler_2to1", "Boiler_3to1", "Boiler_3to2"], "frac_pos_leaked"]
-    check("leaked anomaly min (64.0%)", big.min(), 0.640, 6e-4)
-    check("leaked anomaly max (91.2%)", big.max(), 0.912, 6e-4)
-    check("Boiler_1to3 leaked anomaly (84.9%)", a1.loc["Boiler_1to3", "frac_pos_leaked"], 0.849, 6e-4)
-    check("MSL_G-6toE-1 leaked anomaly (32.7%)", a1.loc["MSL_G-6toE-1", "frac_pos_leaked"], 0.327, 6e-4)
+    print("== Table 11  ranking region (results_a4_v16/a4_summary.csv, from score dumps by a4_rank_v16.py)")
+    a4s = rd("results_a4_v16/a4_summary.csv")
+    print("     " + " | ".join(a4s.columns))
+    T11 = {"AUROC": (0.040, 0.011, "10/2", 0.011), "pAUROC": (-0.000, 0.000, "7/6", 0.808),
+           "R-precision": (0.002, 0.000, "6/5", 1.000), "Recall": (-0.001, 0.000, "6/2", 0.263),
+           "AUPR": (0.007, 0.003, "10/3", 0.068)}
+    for _, r in a4s.iterrows():
+        key = next((k for k in T11 if str(r.iloc[0]).lower().startswith(k.lower()[:4])), None)
+        if key is None:
+            continue
+        w = T11[key]
+        vals = r.to_dict()
+        mean = next(v for k, v in vals.items() if "mean" in str(k).lower())
+        med = next(v for k, v in vals.items() if "median" in str(k).lower())
+        p = next(v for k, v in vals.items() if str(k).lower().startswith("p") or "wilcoxon" in str(k).lower())
+        check(f"{key} mean difference", float(mean), w[0])
+        check(f"{key} median", float(med), w[1])
+        check(f"{key} p", float(p), w[3])
+        check(f"{key} improved/degraded", f"{int(vals['win'])}/{int(vals['loss'])}", w[2])
 
-    print("== Table 4  IN/OUT, Boiler 6, rho 0 -> 40 (cell-level means, S2)")
-    mm = pd.read_csv(R / "mechanism_merged.csv", low_memory=False)
-    mm = mm[mm.pair.str.startswith("Boiler") & (mm.stage == "S2")]
-    t4 = {("adapter_latent", "auroc_in"): (0.706, 0.550), ("full_ft", "auroc_in"): (0.804, 0.440),
-          ("adapter_isca", "auroc_in"): (0.689, 0.577), ("source_only", "auroc_in"): (0.590, 0.590),
-          ("adapter_latent", "auroc_out"): (0.541, 0.555), ("full_ft", "auroc_out"): (0.587, 0.562),
-          ("source_only", "auroc_out"): (0.507, 0.507)}
-    for (m, col), (w0, w4) in t4.items():
-        x = mm[mm.method == m].groupby("contam")[col].mean()
-        check(f"{m} {col} rho=0", x[0.0], w0, 6e-4)
-        check(f"{m} {col} rho=40", x[0.4], w4, 6e-4)
+    print("== Table 12  gain by capacity (SWEEP_REPORT, E2, 12 pairs, 3 seeds)")
+    sw = v0[(v0.stage == "SW") & (folder(v0) == "SWEEP_REPORT")]
+    Gs = gains(sw, "auroc_nopool_temporal")
+    T12 = {"shift_lr1e-3_e40_p8": (0.010, 0.004, "8/2", -0.013, 0.042), "diag_lr1e-3_e40_p8": (0.014, 0.008, "8/2", -0.013, 0.034),
+           "bneck8_lr1e-3_e40_p8": (0.037, 0.010, "8/2", -0.024, 0.021), "bneck16_lr1e-3_e40_p8": (0.042, 0.009, "8/2", -0.026, 0.027),
+           "bneck32_lr0.001_e40_p8": (0.042, 0.010, "8/2", -0.022, 0.027), "linear_lr1e-3_e40_p8": (0.041, 0.006, "7/3", -0.025, 0.064),
+           "bneck64_lr1e-3_e40_p8": (0.043, 0.011, "8/2", -0.029, 0.027), "bneck128_lr1e-3_e40_p8": (0.045, 0.009, "8/2", -0.021, 0.021),
+           "fullft_lr0.0003_e40": (0.080, 0.069, "7/5", -0.123, 0.092)}
+    check("pairs", float(Gs.shape[0]), 12, 0)
+    for m, w in T12.items():
+        s = summ(Gs[m])
+        check(f"{m} mean", s["mean"], w[0])
+        check(f"{m} median", s["median"], w[1])
+        check(f"{m} win/loss", f"{s['win']}/{s['loss']}", w[2])
+        check(f"{m} worst", s["worst"], w[3])
+        check(f"{m} p", s["p"], w[4])
 
-    print("== Table 6  same split, rho 5 -> 40 (A3)")
-    a3 = pd.read_csv(R / "tables_final" / "A3_split_controlled.csv").set_index(["metric", "method"])
-    for (metric, m), w in {("auroc", "adapter_latent"): -0.055, ("auroc_nopool_temporal", "adapter_latent"): -0.002,
-                           ("auroc_nopool_temporal", "adapter_isca"): 0.003, ("auroc_nopool_temporal", "full_ft"): -0.006}.items():
-        check(f"{metric} {m}", a3.loc[(metric, m), "delta_5_to_40"], w, 6e-4)
+    print("== Table 13  external reference methods (8 pairs, seeds 0-2; s5_rescored_v16.csv for SMAP_G-6toE-1)")
+    P8 = [p for p in S1.pair.unique() if p.startswith(("SMD", "MSL"))]
+    x1 = S1[S1.pair.isin(P8) & (S1.seed <= 2)].copy()
+    x1["v"] = metric(x1, "auroc_nopool_temporal")
+    s5 = v0[(v0.stage == "S5") & (folder(v0) == "S5_baseline") & v0.pair.isin(P8)].copy()
+    rs5 = rd("s5_rescored_v16.csv").set_index(["pair", "seed", "method"])
+    s5["v"] = [rs5.loc[(p, s, m), "auroc_nopool_temporal"] if (p, s, m) in rs5.index else a
+               for p, s, m, a in zip(s5.pair, s5.seed, s5.method, s5.auroc)]
+    check("SMAP_G-6toE-1 external dumps rescored", float(len(rs5)), 6, 0)
+    T13 = {"source_only": (0.630, 0.271), "adapter_latent": (0.669, 0.380), "full_ft": (0.727, 0.531),
+           "tranad": (0.711, 0.514), "usad": (0.708, 0.281)}
+    pm = {}
+    for m, w in T13.items():
+        x = x1 if m in ("source_only", "adapter_latent", "full_ft") else s5
+        pm[m] = x[x.method == m].groupby("pair").v.mean()
+        check(f"{m} mean AUROC", pm[m].mean(), w[0])
+        check(f"{m} worst AUROC", pm[m].min(), w[1])
+    check("full FT > TranAD (pairs of 8)", float((pm["full_ft"] > pm["tranad"]).sum()), 5, 0)
+    check("full FT > USAD (pairs of 8)", float((pm["full_ft"] > pm["usad"]).sum()), 4, 0)
 
-    print("== Table 10  capacity ladder (tables_final/R3, sweep)")
-    r3 = pd.read_csv(R / "tables_final" / "R3_pareto_report.csv")
-    r3 = r3[r3.subset == "sweep"].set_index("params")
-    for prm, (mu, wo, p) in {128: (0.011, -0.013, 0.034), 2184: (0.038, -0.024, 0.021), 8352: (0.043, -0.022, 0.027),
-                             33024: (0.048, -0.021, 0.021), 852243: (0.084, -0.123, 0.092)}.items():
-        r = r3.loc[prm]
-        check(f"params {prm} mean", r["mean"], mu, 6e-4)
-        check(f"params {prm} worst", r["worst_drop"], wo, 6e-4)
-        check(f"params {prm} p", r["p_wilcoxon"], p, 6e-4)
+    print("== Section 5.4  least-squares slopes rho 0-40% and matched subsample (Boiler: results_s2/s2_slopes.csv)")
+    for m, w in {"adapter_latent": (-0.311, 0.022), "full_ft": (-0.670, -0.021)}.items():
+        for col, val in zip(("auroc", "auroc_nopool_temporal"), w):
+            check(f"{m} {col} Boiler", ls_slope(S2, col, m).filter(like="Boiler").mean(), val)
+    ss = rd("results_s2/s2_slopes.csv")
+    ss = ss[ss.pair.str.startswith("Boiler")]
+    check("matched subsample adapter_latent Boiler", ss[ss.method == "adapter_latent"].slope_E0_matched.mean(), 0.022)
+    check("matched subsample full_ft Boiler", ss[ss.method == "full_ft"].slope_E0_matched.mean(), -0.020)
+    sm_sl = [ls_slope(S2, c, m)["MSL_G-6toE-1"] for m in ("adapter_latent", "full_ft") for c in ("auroc", "auroc_nopool_temporal")]
+    check("SMAP_G-6toE-1 E0/E2 slopes, lowest", min(sm_sl), -0.009)
+    check("SMAP_G-6toE-1 E0/E2 slopes, highest", max(sm_sl), -0.003)
 
-    print("== Table 11  external reference methods (A6, 7 pairs)")
-    a6 = pd.read_csv(R / "tables_final" / "A6_external_baseline.csv").set_index("pair")
-    for m, (mu, wo) in {"source_only": (0.679, 0.542), "adapter_latent": (0.705, 0.542), "full_ft": (0.753, 0.531),
-                        "tranad": (0.710, 0.514), "usad": (0.769, 0.501)}.items():
-        check(f"{m} mean", a6.loc["MEAN", m], mu, 6e-4)
-        check(f"{m} worst", a6.loc["WORST", m], wo, 6e-4)
+    print("== Section 5.4  detection-reversed pairs (no adaptation, E2(0)) and USAD on the same pairs")
+    rev = base.sort_values().head(4)
+    for p, w in zip(rev.index, (0.258, 0.264, 0.343, 0.438)):
+        check(f"no-adaptation E2 AUROC {p}", rev[p], w)
+    check("pairs with no-adaptation E2 AUROC < 0.5", float((base < 0.5).sum()), 4, 0)
+    s5all = v0[(v0.stage == "S5") & folder(v0).isin(["S5_baseline", "S5_BOILER"])]
+    usad = s5all[s5all.method == "usad"].groupby("pair").auroc.mean()
+    for p, w in zip(rev.index, (0.272, 0.436, 0.427, 0.503)):
+        check(f"USAD E0 AUROC {p}", usad[p], w)
+    print("== Section 5.5  secondary metrics (14 pairs, 15 seeds)")
+    sec = S1.copy()
+    zero = sec.groupby("pair").frac_removed_temporal.transform("max").fillna(0) <= 1e-12
+    sec["aupr_e2"] = np.where(zero & sec.aupr_nopool_temporal.isna(), sec.aupr, sec.aupr_nopool_temporal)
+    sec["lift_e2"] = np.where(zero & sec.aupr_nopool_temporal.isna(), sec.aupr_lift,
+                              sec.aupr_nopool_temporal / (sec.pos_temporal / sec.n_keep_temporal))
+    def g2(col):
+        c = sec.pivot_table(index=["pair", "seed"], columns="method", values=col)
+        return c.sub(c["source_only"], axis=0).groupby(level=0).mean()
+    s = summ(g2("aupr_e2")["adapter_latent"])
+    check("adapter AUPR (E2) mean", s["mean"], 0.006)
+    check("adapter AUPR (E2) improved/degraded", f"{s['win']}/{s['loss']}", "10/3")
+    check("adapter AUPR (E2) p", s["p"], 0.068)
+    s = summ(g2("lift_e2")["adapter_latent"])
+    check("adapter AUPR lift (E2) mean", s["mean"], 0.075)
+    check("adapter AUPR lift (E2) p", s["p"], 0.058)
+    s = summ(g2("aupr_e2")["full_ft"])
+    check("full FT AUPR (E2) mean", s["mean"], 0.036)
+    check("full FT AUPR (E2) improved/degraded", f"{s['win']}/{s['loss']}", "9/5")
+    check("full FT AUPR (E2) p", s["p"], 0.217)
+    s = summ(gains(S1, "f1_far0.01")["adapter_latent"])
+    check("adapter F1 at 1% FAR (E0) mean", s["mean"], 0.011)
+    check("adapter F1 at 1% FAR (E0) p", s["p"], 0.037)
+    ev = rs[rs.evaluable.astype(bool)]
+    check("median anomaly ratio of the controlled sets", (ev.pos_temporal / ev.n_keep_temporal).median(), 0.063)
 
-    print("== Table 12  5-seed row (work/results_rescored.csv)")
-    g5, _ = pair_gain(load(R / "results_rescored.csv"), "auroc_nopool_temporal")
-    for m, (mu, wo, p) in {"adapter_latent": (0.037, -0.009, 0.004), "full_ft": (0.096, -0.104, 0.025)}.items():
-        s = summary(g5[m])
-        check(f"{m} mean", s["mean"], mu, 6e-4)
-        check(f"{m} worst", s["worst"], wo, 6e-4)
-        check(f"{m} p", s["p"], p, 6e-4)
+    print("== Section 5.6  tuning search (SWEEP_TUNE, 2 tuning pairs, 3 seeds)")
+    tu = v0[(v0.stage == "SW") & (folder(v0) == "SWEEP_TUNE")]
+    six = [c for c in tu.method.unique() if c.startswith("bneck32_")]
+    check("adapter settings searched", float(len(six)), 6, 0)
+    for col, lo, hi in (("auroc_nopool_exact", 0.0538, 0.0580), ("auroc_nopool_temporal", 0.0251, 0.0283)):
+        gm = gains(tu, col)[six].mean()
+        check(f"adapter {col} lowest", gm.min(), lo, 4)
+        check(f"adapter {col} highest", gm.max(), hi, 4)
+    ft = [c for c in tu.method.unique() if c.startswith("fullft_")]
+    e1, e2 = gains(tu, "auroc_nopool_exact")[ft].mean(), gains(tu, "auroc_nopool_temporal")[ft].mean()
+    check("full FT best setting under E1", e1.idxmax(), "fullft_lr0.0003_e40")
+    check("full FT best setting under E2", e2.idxmax(), "fullft_lr0.0001_e40")
+    check("full FT E2 advantage of the E2-best setting", e2.max() - e2["fullft_lr0.0003_e40"], 0.003)
 
-    print("== Table 15  ranking region (results_a4_new/a4_summary.csv)")
-    a4 = pd.read_csv(R / "results_a4_new" / "a4_summary.csv").set_index("metric")
-    for m, (mu, p) in {"AUROC": (0.041, 0.011), "pAUROC": (-0.001, 0.808), "R-precision": (0.001, 0.937),
-                       "recall@1%FAR": (-0.001, 0.263), "AUPR": (0.007, 0.068)}.items():
-        check(f"{m} mean", a4.loc[m, "mean"], mu, 6e-4)
-        check(f"{m} p", a4.loc[m, "p"], p, 6e-4)
+    n, ok = len(RESULTS), sum(RESULTS)
+    print(f"\n{ok}/{n} checks passed")
+    print("Not covered here: Table 14 (scaler settings) and Section 5.8 / Table 15 (robot fleet, data under NDA).")
+    return 0 if ok == n else 1
 
-    print("== Table C.1  normalization intervention (cliptest_out/C1)")
-    c1 = pd.read_csv(R / "cliptest_out" / "C1_normalization_variants.csv").pivot(index="pair", columns="variant", values="auroc_tail")
-    d = c1["clip"] - c1["raw"]
-    check("clip - raw mean (+0.0011)", d.mean(), 0.0011, 6e-5)
-    check("clip - raw max (+0.0031)", d.max(), 0.0031, 6e-5)
-    check("Boiler_2to1 raw (0.2910)", c1.loc["Boiler_2to1", "raw"], 0.2910, 6e-5)
 
-    print(f"\n{sum(CHECKS)}/{len(CHECKS)} checks passed")
+def bootstrap_ci(G, root):
+    """Pair-level 95% bootstrap interval from code/a1_target_sensitivity.py (fixed RNG)."""
+    with tempfile.TemporaryDirectory() as t:
+        g = G.stack().rename("gain").reset_index()
+        g.columns = ["pair", "method", "gain"]
+        g.to_csv(Path(t) / "g.csv", index=False)
+        subprocess.run([sys.executable, str(root / "code" / "a1_target_sensitivity.py"), "--gains",
+                        str(Path(t) / "g.csv"), "--out", t], check=True, capture_output=True)
+        a = pd.read_csv(Path(t) / "a1_aggregate.csv")
+    a = a[a.unit == "pair"].set_index("method")
+    return {m: (a.loc[m, "ci_lo"], a.loc[m, "ci_hi"]) for m in a.index}
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

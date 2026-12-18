@@ -1,19 +1,25 @@
-"""make_paper_figures.py — data figures of the paper (Fig. 3–7) from the stored results in work/.
+"""make_paper_figures.py - data figures of the paper (manuscript v16, Fig. 3-7) from the stored results in work/.
 
     python run.py make_paper_figures.py              # writes work/figures_paper/Fig3..Fig7.png
     python run.py make_paper_figures.py --out figs
 
-No retraining. Aggregation follows the paper:
-    Fig. 3  Boiler 6 pairs, S2 (3 seeds), means over pair-seed cells, IN / OUT of the pool span
-    Fig. 4  E2 contamination curves, complete-case pairs (13; Boiler_3to2 has diverged full-FT cells)
-    Fig. 5  pair-level ΔAUROC vs no adaptation, E2(0), 14 pairs x 15 seeds
-    Fig. 6  capacity ladder, 12 report pairs, mean with 95% bootstrap CI and worst observed loss
-    Fig. 7  Boiler test streams by temporal decile (seed 0): anomaly ratio and no-adaptation AUROC
+No retraining. Aggregation follows Section 4.3 of the paper (same rules as tools/verify_paper_numbers.py):
+    Fig. 3  Boiler six pairs (five for full fine-tuning), S2, 3 seeds; windows IN / OUT of the pool span
+            (mechanism_merged.csv)
+    Fig. 4  E2(0) contamination curves on 13 pairs (Boiler_3to2 excluded), S2 run folders, 3 seeds
+            (results_rescored_v16.csv; SMD pairs from their rerun with score dumps, results_rescored_smd_v16.csv)
+    Fig. 5  Boiler test streams by temporal decile (seed 0): anomaly ratio and no-adaptation AUROC
+    Fig. 6  pair-level gain vs no adaptation, E2(0), 14 pairs x 15 seeds (S1 run folders)
+    Fig. 7  capacity ladder, 12 report pairs, 3 seeds (SWEEP_REPORT): mean with 95% bootstrap interval
+            (code/a1_target_sensitivity.py) and worst observed loss
 Fig. 1 and Fig. 2 are schematic drawings made separately.
 """
 from __future__ import annotations
 
 import argparse
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 import matplotlib
@@ -23,6 +29,10 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 FIELD = ("PB", "XB", "Sim")
+K = ["stage", "pair", "seed", "method", "contam"]
+S1SRC = {"S1_main", "MSL_S1", "BOILER6_S1"}
+S2SRC = {"S2_main", "MSL_S2", "BOILER6_S2", "S2_dump_main"}
+TIE = 1e-4
 NICE = {"source_only": "No adaptation", "adapter_latent": "Adapter (latent, 1%)",
         "adapter_isca": "Adapter + self-refine", "adapter_input": "Adapter (input)",
         "adapter_output": "Adapter (output)", "full_ft": "Full fine-tuning"}
@@ -32,11 +42,50 @@ CURVE = ["source_only", "adapter_latent", "adapter_isca", "full_ft"]
 plt.rcParams.update({"font.size": 8, "figure.dpi": 300, "savefig.bbox": "tight"})
 
 
+def folder(d):
+    return d["__src"].astype(str).str.replace("\\", "/", regex=False).str.split("/").str[-2]
+
+
 def e2(d: pd.DataFrame) -> pd.Series:
-    """E2(0) with the paper's fill rule: only zero-removal pairs fall back to E0."""
-    zero = d.groupby("pair")["frac_removed_temporal"].transform("first") == 0
+    """E2 with the paper's fill rule: only pairs where the mask removes nothing fall back to E0."""
+    zero = d.groupby("pair")["frac_removed_temporal"].transform("max").fillna(0) <= 1e-12
     return pd.Series(np.where(zero & d["auroc_nopool_temporal"].isna(), d["auroc"],
                               d["auroc_nopool_temporal"]), index=d.index)
+
+
+def load_s1():
+    d = pd.read_csv("results_rescored_v16.csv", low_memory=False)
+    d = d[(d.stage == "S1") & folder(d).isin(S1SRC) & ~d.pair.str.startswith(FIELD)].drop_duplicates(K)
+    return d.assign(m=e2(d))
+
+
+def load_s2():
+    d = pd.read_csv("results_rescored_v16.csv", low_memory=False)
+    d = d[(d.stage == "S2") & folder(d).isin(S2SRC) & ~d.pair.str.startswith(FIELD)].copy()
+    d["_dump"] = folder(d) == "S2_dump_main"            # Boiler reruns with score dumps replace their S2_main rows
+    d = d.sort_values("_dump", ascending=False).drop_duplicates(K).drop(columns="_dump")
+    smd = pd.read_csv("results_rescored_smd_v16.csv", low_memory=False)
+    d = pd.concat([d[~d.pair.str.startswith("SMD")], smd[[c for c in smd.columns if c in d.columns]]])
+    return d.assign(m=e2(d))
+
+
+def pair_gains(d):
+    """Gain vs no adaptation within each (pair, seed) cell valid for both, then mean over seeds."""
+    c = d.pivot_table(index=["pair", "seed"], columns="method", values="m")
+    return c.sub(c["source_only"], axis=0).drop(columns="source_only").groupby(level=0).mean()
+
+
+def bootstrap_ci(g):
+    """95% bootstrap interval over pairs, computed by code/a1_target_sensitivity.py (fixed RNG)."""
+    here = Path(__file__).resolve().parent
+    with tempfile.TemporaryDirectory() as t:
+        x = g.stack().rename("gain").reset_index()
+        x.columns = ["pair", "method", "gain"]
+        x.to_csv(Path(t) / "g.csv", index=False)
+        subprocess.run([sys.executable, str(here / "a1_target_sensitivity.py"), "--gains", str(Path(t) / "g.csv"),
+                        "--out", t], check=True, capture_output=True)
+        a = pd.read_csv(Path(t) / "a1_aggregate.csv")
+    return a[a.unit == "pair"].set_index("method")[["ci_lo", "ci_hi"]]
 
 
 def fig3(out):
@@ -44,9 +93,11 @@ def fig3(out):
     m = m[m.pair.str.startswith("Boiler") & (m.stage == "S2")]
     fig, ax = plt.subplots(1, 2, figsize=(7.2, 2.8))
     for meth in CURVE:
-        g = m[m.method == meth].groupby("contam")
+        x = m[m.method == meth]
         for k, col in enumerate(["auroc_in", "auroc_out"]):
-            y = g[col].mean()
+            # cells (pair, seed) valid at every level, so full fine-tuning keeps five pairs as in Table 4
+            p = x.pivot_table(index=["pair", "seed"], columns="contam", values=col).dropna()
+            y = p.mean()
             ax[k].plot(y.index * 100, y.values, "o-", ms=3, color=COL[meth], label=NICE[meth])
             ax[k].annotate(f"{round(y.iloc[-1], 3) - round(y.iloc[0], 3):+.3f}", (y.index[-1] * 100, y.iloc[-1]),
                            xytext=(4, 0), textcoords="offset points", fontsize=6, color=COL[meth], va="center")
@@ -57,63 +108,20 @@ def fig3(out):
 
 
 def fig4(out):
-    d = pd.read_csv("results_rescored.csv", low_memory=False)
-    d = d[(d.stage == "S2") & ~d.pair.str.startswith(FIELD)].copy()
-    d["m"] = e2(d)
-    per = d.pivot_table(index="pair", columns=["method", "contam"], values="m", aggfunc="mean")
-    cc = per.dropna().index
+    d = load_s2()
+    d = d[d.pair != "Boiler_3to2"]                    # full fine-tuning failed at rho > 0 (Section 5.6)
+    per = d.groupby(["method", "contam", "pair"])["m"].mean()
     fig, ax = plt.subplots(figsize=(3.6, 2.6))
     for meth in CURVE:
-        y = per[meth].loc[cc].mean()
+        y = per[meth].groupby(level=0).mean()
         ax.plot(y.index * 100, y.values, "o-", ms=3, color=COL[meth], label=NICE[meth])
     ax.set_xlabel("Anomaly injection level ρ (% of clean windows)"); ax.set_ylabel("AUROC (leakage-controlled)")
-    ax.text(0.98, 0.97, f"n = {len(cc)} pairs (complete case)", transform=ax.transAxes, ha="right", va="top", fontsize=6)
+    ax.text(0.98, 0.97, f"n = {d.pair.nunique()} pairs, 3 seeds", transform=ax.transAxes, ha="right", va="top", fontsize=6)
     ax.legend(frameon=False, fontsize=6, ncol=2, loc="lower center")
     fig.savefig(out / "Fig4_contamination_controlled.png"); plt.close(fig)
 
 
 def fig5(out):
-    d = pd.read_csv("core_results_seed15/results_rescored.csv", low_memory=False)
-    d = d[(d.stage == "S1") & ~d.pair.str.startswith(FIELD)].copy()
-    d["m"] = e2(d)
-    pm = d.groupby(["pair", "method"])["m"].mean().unstack()
-    g = pm.sub(pm["source_only"], axis=0)
-    meths = ["adapter_input", "adapter_isca", "adapter_latent", "adapter_output", "full_ft"]
-    fig, ax = plt.subplots(figsize=(4.6, 3.0))
-    rng = np.random.default_rng(0)
-    for i, meth in enumerate(meths):
-        y = g[meth].values
-        ax.scatter(i + rng.uniform(-0.12, 0.12, y.size), y, s=9, color=COL[meth], alpha=0.85)
-        ax.hlines(np.median(y), i - 0.25, i + 0.25, color="k", lw=1.2)
-        ax.hlines(y.mean(), i - 0.25, i + 0.25, color="k", lw=0.8, ls=":")
-        ax.annotate(f"worst {y.min():+.3f}", (i, y.min()), xytext=(0, -9), textcoords="offset points",
-                    ha="center", fontsize=6)
-    ax.axhline(0, color="0.6", lw=0.6)
-    ax.set_xticks(range(len(meths)), [NICE[m].replace(" (", "\n(") for m in meths], fontsize=6)
-    ax.set_ylabel("ΔAUROC vs no adaptation (per pair)")
-    ax.set_title("solid = median, dotted = mean, n = 14 pairs, 15 seeds", fontsize=7)
-    fig.savefig(out / "Fig5_pair_gains.png"); plt.close(fig)
-
-
-def fig6(out):
-    r = pd.read_csv("tables_final/R3_pareto_report.csv")
-    r = r[r.subset == "sweep"].sort_values("params")
-    fig, ax = plt.subplots(figsize=(4.6, 3.0))
-    y = np.arange(len(r))
-    ax.errorbar(r["mean"], y, xerr=[r["mean"] - r["ci_lo"], r["ci_hi"] - r["mean"]], fmt="o",
-                color="#1f77b4", ms=3, capsize=2, label="mean ΔAUROC [95% bootstrap CI]")
-    ax.scatter(r["worst_drop"], y, marker="v", color="#d62728", s=14, label="worst observed loss (12 pairs)")
-    for yy, (_, row) in zip(y, r.iterrows()):
-        ax.text(1.0, yy, f"{int(row.wins)}/{int(row.losses)}", transform=ax.get_yaxis_transform(),
-                ha="right", va="center", fontsize=6)
-    ax.set_yticks(y, [f"{m.split('_')[0]} ({int(p):,})" for m, p in zip(r.method, r.params)], fontsize=6)
-    ax.axvline(0, color="0.6", lw=0.6)
-    ax.set_xlabel("ΔAUROC vs no adaptation (leakage-controlled, 12 pairs)")
-    ax.legend(frameon=False, fontsize=6, loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=2)
-    fig.savefig(out / "Fig6_capacity.png"); plt.close(fig)
-
-
-def fig7(out):
     d = pd.read_csv("diagnose_out/D2_auroc_by_time_decile.csv")
     fig, ax = plt.subplots(1, 2, figsize=(7.2, 2.6))
     tg = {"1": ["Boiler_2to1", "Boiler_3to1"], "2": ["Boiler_1to2", "Boiler_3to2"], "3": ["Boiler_1to3", "Boiler_2to3"]}
@@ -128,7 +136,51 @@ def fig7(out):
         ax[1].plot(r.decile, r.auroc, "o-" if p[-1] in "12" else "o--", ms=2.5, label=p[7:])
     ax[1].set_xlabel("Decile of the target test stream"); ax[1].set_ylabel("AUROC within the decile")
     ax[1].legend(frameon=False, fontsize=6, ncol=2); ax[1].set_title("(b) no-adaptation AUROC per decile (seed 0)", fontsize=8)
-    fig.savefig(out / "Fig7_boiler_deciles.png"); plt.close(fig)
+    fig.savefig(out / "Fig5_boiler_deciles.png"); plt.close(fig)
+
+
+def fig6(out):
+    g = pair_gains(load_s1())
+    meths = ["adapter_input", "adapter_isca", "adapter_latent", "adapter_output", "full_ft"]
+    fig, ax = plt.subplots(figsize=(4.6, 3.0))
+    rng = np.random.default_rng(0)
+    for i, meth in enumerate(meths):
+        y = g[meth].dropna().values
+        ax.scatter(i + rng.uniform(-0.12, 0.12, y.size), y, s=9, color=COL[meth], alpha=0.85)
+        ax.hlines(np.median(y), i - 0.25, i + 0.25, color="k", lw=1.2)
+        ax.hlines(y.mean(), i - 0.25, i + 0.25, color="k", lw=0.8, ls=":")
+        ax.annotate(f"worst {y.min():+.3f}", (i, y.min()), xytext=(0, -9), textcoords="offset points",
+                    ha="center", fontsize=6)
+    ax.axhline(0, color="0.6", lw=0.6)
+    ax.set_xticks(range(len(meths)), [NICE[m].replace(" (", "\n(") for m in meths], fontsize=6)
+    ax.set_ylabel("ΔAUROC vs no adaptation (per pair)")
+    ax.set_title("solid = median, dotted = mean, n = 14 pairs, 15 seeds", fontsize=7)
+    fig.savefig(out / "Fig6_pair_gains.png"); plt.close(fig)
+
+
+def fig7(out):
+    d = pd.read_csv("results_rescored_v16.csv", low_memory=False)
+    d = d[(d.stage == "SW") & (folder(d) == "SWEEP_REPORT")].drop_duplicates(K)
+    d = d.assign(m=e2(d))
+    g = pair_gains(d)
+    ci = bootstrap_ci(g)
+    params = d[d.method != "source_only"].groupby("method").trainable_params.max()
+    order = params.sort_values().index
+    fig, ax = plt.subplots(figsize=(4.6, 3.0))
+    y = np.arange(len(order))
+    mean = g[order].mean()
+    ax.errorbar(mean, y, xerr=[mean - ci.loc[order, "ci_lo"], ci.loc[order, "ci_hi"] - mean], fmt="o",
+                color="#1f77b4", ms=3, capsize=2, label="mean ΔAUROC [95% bootstrap interval]")
+    ax.scatter(g[order].min(), y, marker="v", color="#d62728", s=14, label="worst observed loss (12 pairs)")
+    for yy, m in zip(y, order):
+        x = g[m].dropna()
+        ax.text(1.0, yy, f"{int((x > TIE).sum())}/{int((x < -TIE).sum())}", transform=ax.get_yaxis_transform(),
+                ha="right", va="center", fontsize=6)
+    ax.set_yticks(y, [f"{m.split('_')[0]} ({int(params[m]):,})" for m in order], fontsize=6)
+    ax.axvline(0, color="0.6", lw=0.6)
+    ax.set_xlabel("ΔAUROC vs no adaptation (leakage-controlled, 12 pairs)")
+    ax.legend(frameon=False, fontsize=6, loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=2)
+    fig.savefig(out / "Fig7_capacity.png"); plt.close(fig)
 
 
 def main():
