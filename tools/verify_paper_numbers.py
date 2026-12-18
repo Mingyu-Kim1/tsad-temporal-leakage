@@ -438,6 +438,114 @@ def main():
     big = max((ps[q][["A", "V", "N0"]].sub(ps[q]["AV"], axis=0)).abs().max().max() for q in ("gain_rho0", "slope_0_20"))
     check("largest change of a gain or slope in one seed", big, 0.097)
 
+    print("== Further text values (Sections 3.2, 4.2, 5.2-5.6, 6.3)")
+    from scipy import stats as st
+    Bc = S2[S2.pair.str.startswith("Boiler") & (S2.pair != "Boiler_3to2")]
+    sl = {m: (slope(Bc, "auroc", m, 0.0, 0.2), slope(Bc, "auroc", m, 0.05, 0.4)) for m in ("adapter_latent", "full_ft")}
+    check("5.2.3 five pairs: adapter / full FT, rho 0-20%", sl["adapter_latent"][0], -0.120)
+    check("5.2.3 ratio rho 0-20%", sl["full_ft"][0] / sl["adapter_latent"][0], 2.6, 1)
+    check("5.2.3 ratio rho 5-40%", sl["full_ft"][1] / sl["adapter_latent"][1], 1.3, 1)
+    x2 = v0[(v0.stage == "S2") & folder(v0).isin(S2SRC)].copy()
+    x2["_d"] = folder(x2) == "S2_dump_main"
+    x2 = x2.sort_values("_d", ascending=False).drop_duplicates(K)
+    rem = rd("rescore_summary_v16.csv").set_index("pair").frac_removed_temporal
+    lk = au.set_index("pair").frac_pos_leaked.copy()
+    lk["MSL_G-6toE-1"] = 1 - t1.pos_kept / pos_all
+    for m, n_exp, w in (("adapter_latent", 23, (-0.10, 0.65, -0.13, 0.57)), ("full_ft", 22, (0.00, 1.00, 0.00, 1.00))):
+        p = x2[x2.method == m].pivot_table(index=["pair", "seed"], columns="contam", values="auroc")
+        s = (p[0.2] - p[0.0]).dropna().groupby(level=0).mean()
+        for k, ext in enumerate((rem, lk)):
+            z = pd.concat([s.rename("s"), ext.rename("e")], axis=1).dropna()
+            r = st.spearmanr(z.s, z.e)
+            check(f"5.2.4 Spearman {m} vs {'removal' if k == 0 else 'leaked share'} (n={len(z)})", r.correlation + 0.0, w[2 * k], 2)
+            check(f"5.2.4 p {m} vs {'removal' if k == 0 else 'leaked share'}", r.pvalue, w[2 * k + 1], 2)
+        check(f"5.2.4 pairs for {m}", float(len(s)), n_exp, 0)
+    for m, w in (("adapter_latent", (-0.000, 0.025)), ("adapter_isca", (-0.002, 0.016)), ("full_ft", (-0.036, 0.032))):
+        x = B[B.method == m].copy()
+        x["v"] = metric(x, "auroc_nopool_temporal")
+        p = x.pivot_table(index=["pair", "seed"], columns="contam", values="v")
+        s = (p[0.2] - p[0.0]).dropna().groupby(level=0).mean()
+        se = s.std(ddof=1) / np.sqrt(len(s))
+        t = st.t.ppf(0.95, len(s) - 1)
+        check(f"5.3 90% CI low {m}", s.mean() - t * se, w[0])
+        check(f"5.3 90% CI high {m}", s.mean() + t * se, w[1])
+        tost = max(st.t.sf((s.mean() + 0.05) / se, len(s) - 1), st.t.cdf((s.mean() - 0.05) / se, len(s) - 1))
+        check(f"5.3 TOST p <= 0.02 {m}", float(tost <= 0.02), 1.0, 0)
+    g0, g2 = gains(S1, "auroc").mean(), gains(S1, "auroc_nopool_temporal").mean()
+    shr = 1 - g2 / g0
+    check("5.3 gain shrinkage, full FT", shr["full_ft"], 0.30, 2)
+    check("5.3 gain shrinkage, input adapter", shr["adapter_input"], 0.58, 2)
+    d = G["adapter_latent"]
+    d = d[d != 0]
+    rk = st.rankdata(d.abs())
+    check("5.5 rank-biserial correlation", (rk[d > 0].sum() - rk[d < 0].sum()) / rk.sum(), 0.79, 2)
+    dd = G["full_ft"] - G["adapter_latent"]
+    check("5.5 full FT - adapter mean", dd.mean(), 0.053)
+    check("5.5 full FT - adapter median", dd.median(), 0.039)
+    check("5.5 full FT - adapter larger on", float((dd > 0).sum()), 9, 0)
+    check("5.5 full FT - adapter p", st.wilcoxon(dd).pvalue, 0.119)
+    check("5.5 Spearman gain vs no-adaptation AUROC, adapter", st.spearmanr(base, G.loc[base.index, "adapter_latent"]).correlation, -0.74, 2)
+    check("5.5 Spearman gain vs no-adaptation AUROC, full FT", st.spearmanr(base, G.loc[base.index, "full_ft"]).correlation, -0.67, 2)
+    S1x = S1.assign(x=metric(S1, "auroc_nopool_temporal"))
+    cc = S1x.pivot_table(index=["pair", "seed"], columns="method", values="x")
+    gg = cc.sub(cc["source_only"], axis=0)
+    for m, w in (("adapter_latent", (0.0039, 0.0021)), ("full_ft", (0.0027, 0.0016))):
+        for ns, val in zip((5, 15), w):
+            x = gg[gg.index.get_level_values(1) < ns][m].dropna()
+            var = x.groupby(level=0).var(ddof=1)
+            check(f"5.5 seed SE of mean gain, {m}, {ns} seeds", np.sqrt(var.mean()) / np.sqrt(len(var)) / np.sqrt(ns), val, 4)
+    pp = rd("results_a4_v16/a4_per_pair.csv").pivot(index="pair", columns="method")
+    dA = pp["AUROC"]["adapter_latent"] - pp["AUROC"]["source_only"]
+    dR = pp["R-precision"]["adapter_latent"] - pp["R-precision"]["source_only"]
+    check("5.5 improved pairs losing top-k precision", float((dR[dA > TIE] < -TIE).sum()), 3, 0)
+    s4 = v0[(v0.stage == "S4") & (folder(v0) == "S4_eval14")]
+    s4 = s4.assign(e2=metric(s4, "auroc_nopool_temporal")).groupby("alpha")[["auroc", "e2"]].mean()
+    for al, w0, w2 in ((0.0, 0.682, 0.576), (0.1, 0.644, 0.540), (1.0, 0.593, 0.534)):
+        check(f"5.6 alpha={al} E0", s4.loc[al, "auroc"], w0)
+        check(f"5.6 alpha={al} E2", s4.loc[al, "e2"], w2)
+    check("5.6 alpha <= 1e-2 within 0.004 of alpha = 0", float((s4.loc[[1e-4, 1e-3, 1e-2], "auroc"] - s4.loc[0.0, "auroc"]).abs().max() <= 0.004), 1.0, 0)
+    kb = s5.groupby("method").deploy_storage_kb.agg(["min", "max"])
+    check("5.6 TranAD storage min (KB)", kb.loc["tranad", "min"], 224, 0)
+    check("5.6 TranAD storage max (KB)", kb.loc["tranad", "max"], 1020, 0)
+    check("5.6 USAD storage min (KB)", kb.loc["usad", "min"], 699, 0)
+    check("5.6 USAD storage max (KB)", kb.loc["usad", "max"], 3279, 0)
+    ad = x2[x2.method.isin(["adapter_latent", "adapter_isca"])]
+    check("5.6 adapter contamination cells completed", float(ad.auroc.notna().sum()), 690, 0)
+    pr = S1.groupby("method").trainable_params.agg(["min", "max"])
+    check("3.2 backbone parameters, min (14 pairs)", float(pr.loc["full_ft", "min"]), 825188, 0)
+    check("3.2 backbone parameters, max (14 pairs)", float(pr.loc["full_ft", "max"]), 852243, 0)
+    check("6.3 full FT storage min (MB)", S1[S1.method == "full_ft"].deploy_storage_kb.min() / 1024, 3.15, 2)
+    check("6.3 full FT storage max (MB)", S1[S1.method == "full_ft"].deploy_storage_kb.max() / 1024, 3.25, 2)
+    check("6.3 adapter storage (KB)", S1[S1.method == "adapter_latent"].deploy_storage_kb.max(), 32.6, 1)
+    lat = S1.groupby("method").infer_ms_per_window.mean()
+    check("6.3 latency no adaptation (ms)", lat["source_only"], 0.0447, 4)
+    check("6.3 latency adapter (ms)", lat["adapter_latent"], 0.0470, 4)
+    ca = x2[x2.contam == 0.2].groupby("pair").contam_actual.mean()
+    check("4.2 realised rho at 20%, Boiler", ca.filter(like="Boiler").min(), 0.200)
+    check("4.2 realised rho at 20%, two smallest pools", ca.min(), 0.154)
+    rr = (au.pos_in + au.pos_out) / au.n_eval
+    check("5.2.4 anomaly ratio range low", rr.min(), 0.020)
+    check("5.2.4 anomaly ratio range high", rr.max(), 0.863)
+    check("5.2.4 smallest pool", float(x2.n_pool_windows.min()), 13, 0)
+    check("5.2.4 largest pool", float(x2.n_pool_windows.max()), 13738, 0)
+    plv = rd("paper_suite/norm_tables/pair_level.csv")
+    plv = plv[(plv.metric == "auroc_E2f") & plv.method.isin(["adapter_latent", "full_ft"])]
+    pt = plv.pivot_table(index=["pair", "method", "seed"], columns="cond", values=["gain_rho0", "slope_0_20"])
+    ret = []
+    for q in ("gain_rho0", "slope_0_20"):
+        dq = pt[q][["A", "V", "N0"]].sub(pt[q]["AV"], axis=0).abs()
+        ret.append(dq.loc[["SMD_1-1to1-2", "MSL_P-10toP-11"]].max().max())
+        ret.append(dq.loc[["Boiler_1to2", "Boiler_1to3"]]["V"].max())
+    check("5.7 retraining alone, largest change in one seed", max(ret), 0.009)
+    sm2 = plv.groupby(["pair", "method", "cond"])[["gain_rho0", "slope_0_20"]].mean()
+    ret2 = []
+    for q in ("gain_rho0", "slope_0_20"):
+        u = sm2[q].unstack()
+        dq = u[["A", "V", "N0"]].sub(u["AV"], axis=0).abs()
+        ret2.append(dq.loc[["SMD_1-1to1-2", "MSL_P-10toP-11"]].max().max())
+        ret2.append(dq.loc[["Boiler_1to2", "Boiler_1to3"]]["V"].max())
+    check("5.7 retraining alone, largest change in seed means", max(ret2), 0.003)
+
     print("== Section 4.4  rerun with the public code (paper_suite/repro/repro_summary.csv)")
     rp = rd("paper_suite/repro/repro_summary.csv").set_index(["mode", "metric"])
     check("stored backbones: AUROC values compared", float(rp.loc[("ckpt", "auroc"), "n_cells"]), 72, 0)

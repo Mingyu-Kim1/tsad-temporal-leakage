@@ -8,7 +8,7 @@ When a sliding-window anomaly detector is adapted to a target unit with a small 
 
 1. **`leakage_audit/`** — a standalone, NumPy-only implementation of the audit and control used in the paper (exact-match control E1, time-span control E2(g), evaluability check). It does not depend on the experiment code and can be applied to any windowed experiment.
 2. **`code/`** — the full experiment and analysis pipeline.
-3. **`work/`** — the stored results from which the tables and figures of the paper are computed, and **`tools/verify_paper_numbers.py`**, which recomputes Tables 3–14 and selected values reported in the text (367 checks).
+3. **`work/`** — the stored results from which the tables and figures of the paper are computed, and **`tools/verify_paper_numbers.py`**, which recomputes Tables 3–14 and selected values reported in the text (430 checks).
 
 **Release `v1.0` (tag `v1.0-ress`) corresponds to the manuscript prepared for submission to *Reliability Engineering & System Safety* (December 2026).** Files with the suffix `_v16` are the results used for that manuscript. Earlier commits on `main` give different values for some pairs (see *Changes from earlier versions* below).
 
