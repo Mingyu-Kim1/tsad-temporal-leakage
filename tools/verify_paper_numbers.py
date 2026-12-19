@@ -31,6 +31,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+import json
 import numpy as np
 import pandas as pd
 from scipy.stats import wilcoxon
@@ -155,6 +156,11 @@ def main():
     t1 = tm[(tm.pairs == "MSL_G-6toE-1") & (tm.g == 0)].iloc[0]
     pos_all = au.set_index("pair").loc["MSL_G-6toE-1"][["pos_in", "pos_out"]].sum()
     check("SMAP_G-6toE-1 anomalies in leaked span", 1 - t1.pos_kept / pos_all, 0.047)
+    a1g = au.set_index("pair").loc["MSL_G-6toE-1"]   # Table S1 row (patched by code/patch_a1_smap.py)
+    check("Table S1 SMAP_G-6toE-1 removal rate", a1g.frac_win_leaked, 0.0145, 4)
+    check("Table S1 SMAP_G-6toE-1 leaked-anomaly share", a1g.frac_pos_leaked, 0.0467, 4)
+    check("Table S1 SMAP_G-6toE-1 positives kept", float(a1g.pos_kept), float(t1.pos_kept), 0)
+    check("Table S1 SMAP_G-6toE-1 negatives kept", float(a1g.neg_kept), float(t1.neg_kept), 0)
     z7 = rs[rs.pair.str.startswith(("SMD", "MSL")) & (rs.pair != "MSL_G-6toE-1")]
     check("SMD x4, MSL x2, SMAP x1 E2 removal", z7.frac_removed_temporal.max(), 0.0, 0)
     check("E1 masks equal the stored masks (11 targets x 3 gaps)", float(tm.exact_equals_stored.all()), 1.0, 0)
@@ -164,6 +170,7 @@ def main():
     mb = mm[(mm.stage == "S2") & mm.pair.str.startswith("Boiler")]
     T4 = {"source_only": (0.599, 0.599, 0.500, 0.500), "adapter_latent": (0.716, 0.555, 0.540, 0.553),
           "adapter_isca": (0.698, 0.584, 0.545, 0.549), "full_ft": (0.808, 0.443, 0.558, 0.552)}
+    T4D = {"source_only": (0.000, 0.000), "adapter_latent": (-0.160, 0.013), "adapter_isca": (-0.113, 0.004), "full_ft": (-0.365, -0.006)}
     for m, w in T4.items():
         x = mb[mb.method == m]
         for j, col in enumerate(["auroc_in", "auroc_out"]):
@@ -172,6 +179,7 @@ def main():
             check(f"{m} {col} rho=0.4", p[0.4].mean(), w[2 * j + 1])
             if m == "full_ft":
                 check(f"{m} {col} cells (5 pairs x 3 seeds)", len(p), 15, 0)
+            check(f"{m} {col} change rho 0 -> 40% (within cells, before rounding)", (p[0.4] - p[0.0]).mean(), T4D[m][j])
 
     print("== Table 5  slopes rho 0 -> 20% without control (E0)")
     S2 = s2(v0)
@@ -211,6 +219,10 @@ def main():
           "adapter_output": (0.032, -0.053, 0.112, 0.042, "10/0/4", -0.352, 0.153),
           "full_ft": (0.090, 0.022, 0.162, 0.062, "10/1/3", -0.102, 0.035)}
     ci = bootstrap_ci(G, W.parent)
+    tl = rd("two_level_bootstrap.csv").set_index("method")      # code/two_level_bootstrap.py, fixed random state
+    for m, w in {"adapter_latent": (0.012, 0.067), "full_ft": (0.022, 0.162)}.items():
+        check(f"4.3 two-level bootstrap CI low, {m}", tl.loc[m, "ci_lo"], w[0])
+        check(f"4.3 two-level bootstrap CI high, {m}", tl.loc[m, "ci_hi"], w[1])
     for m, w in T8.items():
         s = summ(G[m])
         check(f"{m} mean", s["mean"], w[0])
@@ -489,11 +501,14 @@ def main():
     S1x = S1.assign(x=metric(S1, "auroc_nopool_temporal"))
     cc = S1x.pivot_table(index=["pair", "seed"], columns="method", values="x")
     gg = cc.sub(cc["source_only"], axis=0)
+    SE_ = {}
     for m, w in (("adapter_latent", (0.0039, 0.0021)), ("full_ft", (0.0027, 0.0016))):
         for ns, val in zip((5, 15), w):
             x = gg[gg.index.get_level_values(1) < ns][m].dropna()
             var = x.groupby(level=0).var(ddof=1)
-            check(f"5.5 seed SE of mean gain, {m}, {ns} seeds", np.sqrt(var.mean()) / np.sqrt(len(var)) / np.sqrt(ns), val, 4)
+            se_ = np.sqrt(var.mean()) / np.sqrt(len(var)) / np.sqrt(ns); SE_[(m, ns)] = se_
+            check(f"5.5 seed SE of mean gain, {m}, {ns} seeds", se_, val, 4)
+        check(f"5.5 seed SE reduction 5 -> 15 seeds, {m} (%)", 100 * (1 - SE_[(m, 15)] / SE_[(m, 5)]), {"adapter_latent": 46, "full_ft": 38}[m], 0)
     pp = rd("results_a4_v16/a4_per_pair.csv").pivot(index="pair", columns="method")
     dA = pp["AUROC"]["adapter_latent"] - pp["AUROC"]["source_only"]
     dR = pp["R-precision"]["adapter_latent"] - pp["R-precision"]["source_only"]
@@ -517,6 +532,11 @@ def main():
     check("6.3 full FT storage min (MB)", S1[S1.method == "full_ft"].deploy_storage_kb.min() / 1024, 3.15, 2)
     check("6.3 full FT storage max (MB)", S1[S1.method == "full_ft"].deploy_storage_kb.max() / 1024, 3.25, 2)
     check("6.3 adapter storage (KB)", S1[S1.method == "adapter_latent"].deploy_storage_kb.max(), 32.6, 1)
+    ftkb = S1[S1.method == "full_ft"].deploy_storage_kb
+    check("6.3 100 assets, full FT (MB), min", 100 * ftkb.min() / 1024, 315, 0)
+    check("6.3 100 assets, full FT (MB), max", 100 * ftkb.max() / 1024, 325, 0)
+    check("6.3 100 assets, backbone + 100 adapters (MB), min", (ftkb.min() + 100 * 32.625) / 1024, 6.3, 1)
+    check("6.3 100 assets, backbone + 100 adapters (MB), max", (ftkb.max() + 100 * 32.625) / 1024, 6.4, 1)
     lat = S1.groupby("method").infer_ms_per_window.mean()
     check("6.3 latency no adaptation (ms)", lat["source_only"], 0.0447, 4)
     check("6.3 latency adapter (ms)", lat["adapter_latent"], 0.0470, 4)
@@ -558,7 +578,40 @@ def main():
         r = rp.loc[(mode, "gain_sign_agreement")]
         check(f"{mode}: adaptation gains keeping their sign", float(r.n_identical), 20, 0)
 
+    print("== Section 4.4  agreement between independent runs (reproducibility/S2_earlier_run_results.csv)")
+    old = rd("reproducibility/S2_earlier_run_results.csv")
+    K4 = ["pair", "seed", "method", "contam"]
+    mm_ = v0[(v0.stage == "S2") & (folder(v0) == "S2_main")][K4 + ["auroc"]].merge(old[old.stage == "S2"][K4 + ["auroc"]], on=K4).dropna()
+    dlt = (mm_.auroc_x - mm_.auroc_y).abs()
+    check("4.4 cells compared", float(len(mm_)), 960, 0)
+    check("4.4 share identical (%)", 100 * (dlt == 0).mean(), 91.9, 1)
+    check("4.4 mean absolute deviation (x1e-4)", dlt.mean() * 1e4, 3.6, 1)
+    check("4.4 maximum deviation (x1e-2)", dlt.max() * 1e2, 5.7, 1)
+    lf = json.load(open(W / "jobs_out/final/S1_main/leakfix_summary.json"))["masks"]
+    pools = sorted(x["n_clean"] for x in lf.values())
+    check("4.4 smallest pool (XB1 target; hold-out overlaps the fit set when <= 20)", float(pools[0]), 13, 0)
+    check("4.4 second smallest pool > 20", float(pools[1] > 20), 1.0, 0)
+
+    print("== Supplementary S4  mask verification and sensitivity (supplementary_checks/)")
+    pv = rd("supplementary_checks/pool_verify_summary.csv")
+    check("S4 every per-run mask is a subset of the fixed mask (14 pairs x 5 levels)", float(pv.all_subset.all() and len(pv) == 70), 1.0, 0)
+    sm = rd("supplementary_checks/slopes_masks.csv").set_index(["method", "mask", "rho"])
+    bo = S2[S2.pair.str.startswith("Boiler")]
+    for m in ("adapter_latent", "adapter_isca", "full_ft"):
+        for col, mk in (("auroc", "E0"), ("auroc_nopool_temporal", "E2_cand")):
+            check(f"S3 slope from stored window scores = v16 slope, {m}, {mk}, 0->0.2",
+                  sm.loc[(m, mk, "0->0.2"), "mean"] - slope(bo, col, m, 0.0, 0.2), 0.0, 6)
+    sa = rd("supplementary_checks/sensitivity_abc.csv")
+    for tag, d in (("0", v0), ("L", vL), ("4L", v4)):
+        Gg = gains(stage(d, "S1", S1SRC), "auroc_nopool_temporal")
+        sb = sa[(sa.gap.astype(str) == tag) & (sa.variant == "B")].set_index("method")
+        for m in ("adapter_latent", "full_ft"):
+            check(f"S4 sensitivity variant B = Table 9, g={tag}, {m}", sb.loc[m, "mean"] - Gg[m].mean(), 0.0, 9)
+    sc = sa[(sa.gap.astype(str) == "4L") & (sa.variant == "C")].set_index("method")
+    check("S4 dilation at g=4L, full FT p", sc.loc["full_ft", "p"], 0.135)
+
     n, ok = len(RESULTS), sum(RESULTS)
+
     print(f"\n{ok}/{n} checks passed")
     print("Not covered here: Section 5.8 / Table 15 (robot fleet, data under NDA).")
     return 0 if ok == n else 1

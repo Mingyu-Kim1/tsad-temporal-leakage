@@ -23,6 +23,7 @@ import tempfile
 from pathlib import Path
 
 import matplotlib
+import matplotlib.ticker
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
@@ -89,22 +90,49 @@ def bootstrap_ci(g):
 
 
 def fig3(out):
+    """Fig. 3: AUROC at rho = 0 and 40% in windows overlapping (a) / disjoint from (b) the pool.
+    Cells (pair, seed) valid at both levels, as in Table 4; labels are changes computed before rounding."""
     m = pd.read_csv("mechanism_merged.csv", low_memory=False)
     m = m[m.pair.str.startswith("Boiler") & (m.stage == "S2")]
-    fig, ax = plt.subplots(1, 2, figsize=(7.2, 2.8))
+    rc = {"font.family": "DejaVu Sans", "font.size": 15, "savefig.bbox": "standard"}
+    with plt.rc_context(rc):
+        _fig3(m, out)
+
+
+def _fig3(m, out):
+    fig, ax = plt.subplots(1, 2, figsize=(9.6, 4.3), sharey=True)
+    res = {}
     for meth in CURVE:
-        x = m[m.method == meth]
         for k, col in enumerate(["auroc_in", "auroc_out"]):
-            # cells (pair, seed) valid at every level, so full fine-tuning keeps five pairs as in Table 4
-            p = x.pivot_table(index=["pair", "seed"], columns="contam", values=col).dropna()
-            y = p.mean()
-            ax[k].plot(y.index * 100, y.values, "o-", ms=3, color=COL[meth], label=NICE[meth])
-            ax[k].annotate(f"{round(y.iloc[-1], 3) - round(y.iloc[0], 3):+.3f}", (y.index[-1] * 100, y.iloc[-1]),
-                           xytext=(4, 0), textcoords="offset points", fontsize=6, color=COL[meth], va="center")
-    for k, t in enumerate(["(a) IN: windows overlapping the pool", "(b) OUT: windows disjoint from the pool"]):
-        ax[k].set_title(t, fontsize=8); ax[k].set_xlabel("Anomaly injection level ρ (% of clean windows)")
-    ax[0].set_ylabel("AUROC"); ax[0].legend(frameon=False, fontsize=6)
-    fig.savefig(out / "Fig3_in_out.png"); plt.close(fig)
+            p = m[m.method == meth].pivot_table(index=["pair", "seed"], columns="contam", values=col)[[0.0, 0.4]].dropna()
+            res[(meth, k)] = (p[0.0].mean(), p[0.4].mean(), (p[0.4] - p[0.0]).mean())
+            y0, y1, dl = res[(meth, k)]
+            ax[k].plot([0, 40], [y0, y1], "o-", ms=8, lw=2.5, color=COL[meth], label=NICE[meth])
+    for k in (0, 1):
+        # labels stacked in the order of the end points, at least 0.03 apart
+        order = sorted(CURVE, key=lambda mm: -res[(mm, k)][1])
+        ys, last = [], None
+        for mm in order:
+            y = res[(mm, k)][1]
+            if last is not None and last - y < 0.03:
+                y = last - 0.03
+            ys.append(y); last = y
+        for mm, y in zip(order, ys):
+            ax[k].text(46, y, f"{res[(mm, k)][2]:+.3f}", color=COL[mm], va="center", fontsize=15)
+        ax[k].set_xticks([0, 40]); ax[k].set_xlim(-25, 65); ax[k].set_ylim(0.40, 0.85)
+        ax[k].set_yticks(np.arange(0.40, 0.851, 0.05)); ax[k].yaxis.set_major_formatter(matplotlib.ticker.FormatStrFormatter("%.2f"))
+        ax[k].grid(axis="y", color="0.85"); ax[k].spines[["top", "right"]].set_visible(False)
+    ax[1].tick_params(labelleft=False)
+    ax[0].set_ylabel("AUROC")
+    ax[0].text(-20, 0.84, "Boiler, 6 pairs (full fine-tuning: 5)", color="0.4", va="top", fontsize=15)
+    ax[0].legend(frameon=False, loc="lower left", bbox_to_anchor=(0.0, -0.03), fontsize=15, labelspacing=0.3)
+    fig.subplots_adjust(left=0.105, right=0.975, top=0.97, bottom=0.27, wspace=0.08)
+    fig.text(0.54, 0.13, "Injection level ρ (%)", ha="center", fontsize=16)
+    for k, t in enumerate(("(a) IN: windows overlapping the pool", "(b) OUT: windows disjoint from the pool")):
+        b_ = ax[k].get_position()
+        fig.text((b_.x0 + b_.x1) / 2, 0.015, t, ha="center", fontsize=14)
+    fig.savefig(out / "Fig3_in_out.png", dpi=300)
+    plt.close(fig)
 
 
 def fig4(out):

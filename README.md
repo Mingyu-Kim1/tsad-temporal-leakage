@@ -8,7 +8,7 @@ When a sliding-window anomaly detector is adapted to a target unit with a small 
 
 1. **`leakage_audit/`** — a standalone, NumPy-only implementation of the audit and control used in the paper (exact-match control E1, time-span control E2(g), evaluability check). It does not depend on the experiment code and can be applied to any windowed experiment.
 2. **`code/`** — the full experiment and analysis pipeline.
-3. **`work/`** — the stored results from which the tables and figures of the paper are computed, and **`tools/verify_paper_numbers.py`**, which recomputes Tables 3–14 and selected values reported in the text (430 checks).
+3. **`work/`** — the stored results from which the tables and figures of the paper are computed, and **`tools/verify_paper_numbers.py`**, which recomputes Tables 3–14, the reproducible parts of Supplementary S1 and S4, and selected values reported in the text (472 checks).
 
 **Release `v1.0` (tag `v1.0-ress`) corresponds to the manuscript prepared for submission to *Reliability Engineering & System Safety* (December 2026).** Files with the suffix `_v16` are the results used for that manuscript. Earlier commits on `main` give different values for some pairs (see *Changes from earlier versions* below).
 
@@ -78,7 +78,7 @@ python run.py make_paper_figures.py             # data of Fig. 3-7 from the stor
 
 | Paper | Script (`code/`) | Stored result (`work/`) |
 |---|---|---|
-| Table 3 (leakage audit) | `make_time_masks.py`, `final_36_rescore_timeidx.py`, `leakage_audit/` | `rescore_summary_v16.csv`, `time_mask_check.csv`, `tables_final/A1_leakage_audit.csv` (Boiler; the SMAP_G-6toE-1 row of A1 predates the raw-time masks, its leaked-anomaly share comes from `time_mask_check.csv`) |
+| Table 3 (leakage audit) | `make_time_masks.py`, `final_36_rescore_timeidx.py`, `leakage_audit/` | `rescore_summary_v16.csv`, `time_mask_check.csv`, `tables_final/A1_leakage_audit.csv` (also Table S1; its SMAP_G-6toE-1 row is rebuilt from the raw-time masks by `patch_a1_smap.py`) |
 | Table 4, Fig. 3 (IN / OUT of the pool span) | `final_45_leakage_mechanism.py` | `mechanism_merged.csv` |
 | Tables 5–7 (slopes, gains by definition) | `final_36_rescore_timeidx.py` | `results_rescored_v16.csv` (S2 and S1 run folders) |
 | Table 8, Fig. 6 (gain at ρ = 0) | `final_36_rescore_timeidx.py`, `a1_target_sensitivity.py` (CI) | `results_rescored_v16.csv` (S1) |
@@ -90,11 +90,15 @@ python run.py make_paper_figures.py             # data of Fig. 3-7 from the stor
 | Table 13 (TranAD, USAD) | `run_all_xjtu_fixed.py` (stage S5), `tranad_model.py`, `usad_model.py`, `s5_rescore_v16.py` | `results_rescored_v16.csv` (`S5_baseline`), `s5_rescored_v16.csv` |
 | Section 5.4 (matched subsample) | `s2_matched.py` (`--time-masks time_masks.npz`) | Boiler: `results_s2/`; SMAP_G-6toE-1: `results_s2_v16/` |
 | Table 14, Section 5.7 (scaler 2 × 2: AV / A / V / N0) | `paper_suite/norm_worker.py`, `paper_suite/norm_analyze.py` | `paper_suite/norm_tables/`, `cliptest_out/` |
+| Section 4.3 (two-level bootstrap) | `two_level_bootstrap.py` | `two_level_bootstrap.csv` |
+| Section 4.4 (agreement between independent runs) | — | `reproducibility/S2_earlier_run_results.csv` (S2 rows of an earlier full run) compared with `S2_main` |
 | Section 4.4 (rerun with the public code) | `paper_suite/repro.py` | `paper_suite/repro/repro_summary.csv` |
+| Supplementary S4 (Tables S2–S4, raw-time check, sensitivity) | `supplementary/` | `supplementary_checks/` (see its README) |
+| Supplementary S5 (Tables S5–S10) | `paper_suite/norm_*.py`, `supplementary/norm_scaler.py`, `supplementary/div_check.py` | `cliptest_out/`, `paper_suite/norm_tables/`, `supplementary_checks/` |
 | Fig. 5 (deciles) | `final_65_diagnose.py` | `diagnose_out/` |
 | Fig. 3–7 (drawing) | `make_paper_figures.py` | `figures_paper/` (generated) |
 
-Not included: Section 5.8 / Table 15 (robot fleet, data under NDA). The scripts in `code/paper_suite/` were run from a copy of this repository on the experiment machine (paths in `common.py`); their outputs are stored as listed.
+Not included: Section 5.8 / Table 15 and Supplementary S6 (robot fleet, data under NDA). The scripts in `code/paper_suite/` were run from a copy of this repository on the experiment machine (paths in `common.py`); their outputs are stored as listed.
 
 ### Conventions needed to reproduce the reported values
 
@@ -108,7 +112,7 @@ Not included: Section 5.8 / Table 15 (robot fleet, data under NDA). The scripts 
 
 ### Changes from earlier versions
 
-E1 and E2(g) are now computed by `final_36_rescore_timeidx.py` from masks built on raw time indices (`make_time_masks.py`). Earlier versions of this repository used `final_35_rescore.py`, which dilated window-hash matches; that gives the same masks for Boiler but treated the 122 repeated windows of SMAP_G-6toE-1 as a shared time span (797 windows). The files `results_rescored.csv`, `core_results_seed15/` and `tables_final/` are kept for traceability but are not the source of the reported numbers; `code/check_v16_rescore.py` shows that the two rescorings agree in every S1 cell outside SMAP_G-6toE-1.
+E1 and E2(g) are now computed by `final_36_rescore_timeidx.py` from masks built on raw time indices (`make_time_masks.py`). Earlier versions of this repository used `final_35_rescore.py`, which dilated window-hash matches; that gives the same masks for Boiler but treated the 122 repeated windows of SMAP_G-6toE-1 as a shared time span (797 windows). The files `results_rescored.csv`, `core_results_seed15/` and `tables_final/` (except `A1_leakage_audit.csv`) are kept for traceability but are not the source of the reported numbers; `code/check_v16_rescore.py` shows that the two rescorings agree in every S1 cell outside SMAP_G-6toE-1.
 
 ## Data availability
 
