@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use this code, please cite the article below."
 title: "tsad-temporal-leakage"
 version: "1.0"
-date-released: "2026-12-18"
+date-released: "2026-12-20"
 repository-code: "https://github.com/Mingyu-Kim1/tsad-temporal-leakage"
 authors:
   - family-names: Kim
